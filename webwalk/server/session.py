@@ -90,6 +90,10 @@ class BrowserSession:
         # so an automated walk stays gentle on a live LMS. See _throttle_fetch.
         self._fetch_lock = asyncio.Lock()
         self._last_fetch_ts = 0.0
+        # host -> the most recent `Authorization: Bearer …` value the page itself
+        # sent there. Server-side only: used to authorize in-page fetches and
+        # never returned to a client. See _remember_bearers.
+        self._bearers: dict[str, str] = {}
         self.capture = Capture(SETTINGS.captures_dir, enabled=False)
         # Sibling to `capture`: records the training's API traffic, gated by the
         # same telemetry flag. See docs/network-capture-design.md.
@@ -261,6 +265,8 @@ class BrowserSession:
             "steps_recorded": self.capture.sequence,
             "network_capture": self.network.enabled,
             "network_buffered": len(self.network.peek()),
+            # Hosts we hold a captured bearer token for (names only, never values).
+            "auth_hosts": sorted(self._bearers),
         }
 
     async def shutdown(self) -> None:
@@ -403,8 +409,30 @@ class BrowserSession:
     # exactly the "events since the previous snapshot" model we want: each
     # snapshot pumps, then attaches the drained events to its capture.
 
-    @staticmethod
-    def _read_perf_messages(driver: WebDriver) -> list[dict[str, Any]]:
+    def _remember_bearers(self, messages: list[dict[str, Any]]) -> None:
+        """Note the bearer token the page's own requests carry, per host.
+
+        Some SPAs keep their API token only in memory, so `page_auth` can't find
+        it in web storage. The page still sends it on every API call, and those
+        calls pass through the perf log — so we keep the latest one per host and
+        let `fetch_in_page(page_auth=True)` reuse it. This runs on every drain,
+        telemetry on or off (the token usually first appears during login, before
+        the gate opens); the value stays in this process and is never part of a
+        capture, a network dump or any response.
+        """
+        from urllib.parse import urlparse
+
+        for msg in messages:
+            if msg.get("method") != "Network.requestWillBeSent":
+                continue
+            request = (msg.get("params") or {}).get("request") or {}
+            for name, value in (request.get("headers") or {}).items():
+                if name.lower() == "authorization" and isinstance(value, str) and value[:7].lower() == "bearer ":
+                    host = urlparse(request.get("url") or "").netloc
+                    if host:
+                        self._bearers[host] = value
+
+    def _read_perf_messages(self, driver: WebDriver) -> list[dict[str, Any]]:
         """Drain Chrome's performance log into a list of raw CDP messages.
 
         Each perf-log entry wraps a CDP message as a JSON string; we unwrap to
@@ -423,6 +451,7 @@ class BrowserSession:
                 messages.append(json.loads(entry["message"])["message"])
             except (KeyError, ValueError, TypeError):
                 continue
+        self._remember_bearers(messages)
         return messages
 
     def _flush_network_backlog(self, driver: WebDriver) -> None:
@@ -883,6 +912,9 @@ class BrowserSession:
     # in local/sessionStorage (any value containing a JWT) and attaches it as
     # `Authorization: Bearer …` — so the token is used *in the browser* and never
     # transits to the client. Explicit `headers['Authorization']` wins over it.
+    # An SPA that keeps its token only in memory has nothing in storage to find;
+    # for those, the token last seen on the page's own requests to that host is
+    # used instead (see `_remember_bearers`).
 
     async def _throttle_fetch(self) -> None:
         """Serialize in-page fetches and space them out (interval + jitter)."""
@@ -904,7 +936,7 @@ class BrowserSession:
     _FETCH_JS = """
         const url = arguments[0], method = arguments[1];
         const headers = Object.assign({}, arguments[2] || {});
-        const body = arguments[3], pageAuth = arguments[4];
+        const body = arguments[3], pageAuth = arguments[4], capturedAuth = arguments[5];
         const done = arguments[arguments.length - 1];
         // Find a JWT anywhere in web storage (values may be JSON-wrapped), so we
         // can reuse the SPA's own bearer token without knowing its storage key.
@@ -919,10 +951,13 @@ class BrowserSession:
             }
             return null;
         }
-        let authAttached = false;
+        let authAttached = false, authSource = null;
         if (pageAuth && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
             const t = findBearer();
-            if (t) { headers['Authorization'] = 'Bearer ' + t; authAttached = true; }
+            if (t) { headers['Authorization'] = 'Bearer ' + t; authAttached = true; authSource = 'storage'; }
+            // No token in web storage: fall back to the one the page's own
+            // requests were seen carrying (kept server-side, see _remember_bearers).
+            else if (capturedAuth) { headers['Authorization'] = capturedAuth; authAttached = true; authSource = 'captured'; }
         }
         (async () => {
             try {
@@ -930,9 +965,9 @@ class BrowserSession:
                 if (body !== null && body !== undefined) opts.body = body;
                 const r = await fetch(url, opts);
                 const text = await r.text();
-                done({ ok: r.ok, status: r.status, body: text, authAttached });
+                done({ ok: r.ok, status: r.status, body: text, authAttached, authSource });
             } catch (e) {
-                done({ ok: false, status: 0, error: String(e), authAttached });
+                done({ ok: false, status: 0, error: String(e), authAttached, authSource });
             }
         })();
     """
@@ -948,6 +983,14 @@ class BrowserSession:
         page_auth: bool,
         frame: list[Any],
     ) -> dict[str, Any]:
+        from urllib.parse import urlparse
+
+        captured: str | None = None
+        if page_auth:
+            # Drain first so a token the page sent a moment ago is already known.
+            self._pump_network_sync(driver)
+            host = urlparse(url).netloc or urlparse(driver.current_url).netloc
+            captured = self._bearers.get(host)
         # Fire from inside the target frame's document, so the request carries
         # THAT origin's session and `page_auth` scans THAT frame's web storage.
         # Default (no frame) is the top document — same-origin with portal-api.
@@ -956,7 +999,9 @@ class BrowserSession:
         self._enter_frame_path(driver, frame)
         try:
             driver.set_script_timeout(timeout)
-            result = driver.execute_async_script(self._FETCH_JS, url, method, headers, body, page_auth) or {}
+            result = driver.execute_async_script(
+                self._FETCH_JS, url, method, headers, body, page_auth, captured
+            ) or {}
         finally:
             driver.switch_to.default_content()
         raw = result.get("body")
@@ -973,6 +1018,7 @@ class BrowserSession:
             "ok": result.get("ok", False),
             "error": result.get("error"),
             "auth_attached": result.get("authAttached", False),  # did page_auth find+attach a token?
+            "auth_source": result.get("authSource"),  # "storage" | "captured" | None (never the token itself)
             "body": parsed,
         }
 
