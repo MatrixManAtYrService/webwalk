@@ -912,9 +912,10 @@ class BrowserSession:
     # in local/sessionStorage (any value containing a JWT) and attaches it as
     # `Authorization: Bearer …` — so the token is used *in the browser* and never
     # transits to the client. Explicit `headers['Authorization']` wins over it.
-    # An SPA that keeps its token only in memory has nothing in storage to find;
-    # for those, the token last seen on the page's own requests to that host is
-    # used instead (see `_remember_bearers`).
+    # When the page has already been seen sending a bearer token to the request's
+    # host, that captured token is used in preference (see `_remember_bearers`):
+    # it covers SPAs that keep the token only in memory, and pages whose storage
+    # holds some other service's JWT.
 
     async def _throttle_fetch(self) -> None:
         """Serialize in-page fetches and space them out (interval + jitter)."""
@@ -953,11 +954,15 @@ class BrowserSession:
         }
         let authAttached = false, authSource = null;
         if (pageAuth && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
-            const t = findBearer();
-            if (t) { headers['Authorization'] = 'Bearer ' + t; authAttached = true; authSource = 'storage'; }
-            // No token in web storage: fall back to the one the page's own
-            // requests were seen carrying (kept server-side, see _remember_bearers).
-            else if (capturedAuth) { headers['Authorization'] = capturedAuth; authAttached = true; authSource = 'captured'; }
+            // Prefer the token the page was actually seen sending to THIS host
+            // (kept server-side, see _remember_bearers): it is known to be the
+            // right one. A JWT found in web storage is a guess — storage often
+            // also holds tokens for other services (chat widgets, analytics).
+            if (capturedAuth) { headers['Authorization'] = capturedAuth; authAttached = true; authSource = 'captured'; }
+            else {
+                const t = findBearer();
+                if (t) { headers['Authorization'] = 'Bearer ' + t; authAttached = true; authSource = 'storage'; }
+            }
         }
         (async () => {
             try {
