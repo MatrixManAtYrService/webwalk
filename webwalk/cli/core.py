@@ -182,6 +182,16 @@ def register_core_commands(app: typer.Typer, server_plugins: str = "") -> None:
         """
         _request("/session/connect", json={"start_url": url or None})
 
+    @app.command("login-fields")
+    def login_fields() -> None:
+        """During a login: list the login tab's input fields (attributes, never values)."""
+        _request("/session/login/fields", method="GET")
+
+    @app.command("login-cancel")
+    def login_cancel() -> None:
+        """Abandon a login in progress: closes its tab and unlocks the browser."""
+        _request("/session/login/cancel")
+
     @app.command()
     def telemetry(state: Annotated[str, typer.Argument(help="'on' or 'off'")]) -> None:
         """Open or close the telemetry gate. OFF means the observer doesn't look."""

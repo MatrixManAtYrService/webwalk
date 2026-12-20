@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from webwalk.server.config import SETTINGS
 from webwalk.server.plugins import flow_router, load_server_plugins
-from webwalk.server.session import SESSION, ActionFailed, NotConnected
+from webwalk.server.session import SESSION, ActionFailed, LoginInProgress, NotConnected
 
 logger = structlog.get_logger()
 
@@ -55,6 +55,11 @@ async def _not_connected(request: Request, exc: NotConnected) -> JSONResponse:
             "instructions": "Run `connect` to open the browser first.",
         },
     )
+
+
+@app.exception_handler(LoginInProgress)
+async def _login_in_progress(request: Request, exc: LoginInProgress) -> JSONResponse:
+    return JSONResponse(status_code=423, content={"error": "login_in_progress", "message": str(exc)})
 
 
 @app.exception_handler(HTTPException)
@@ -112,6 +117,36 @@ async def session_login_begin(body: LoginBeginBody) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail={"error": str(exc)})
 
 
+class LoginFillBody(BaseModel):
+    item: str | None = None  # 1Password item title or id; default: whichever item's website matches the tab
+    submit: bool = True
+
+
+@app.post("/session/login/fill")
+async def session_login_fill(body: LoginFillBody | None = None) -> dict[str, Any]:
+    body = body or LoginFillBody()
+    try:
+        return await SESSION.login_fill(item=body.item, submit=body.submit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
+
+
+@app.get("/session/login/fields")
+async def session_login_fields() -> dict[str, Any]:
+    try:
+        return await SESSION.login_describe()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
+
+
+@app.post("/session/login/cancel")
+async def session_login_cancel() -> dict[str, Any]:
+    try:
+        return await SESSION.login_cancel()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
+
+
 @app.post("/session/login/poll")
 async def session_login_poll(body: LoginPollBody) -> dict[str, Any]:
     return await SESSION.login_poll(body.ready_url, body.token_hosts)
@@ -144,6 +179,8 @@ async def session_switch(body: SwitchBody) -> dict[str, Any]:
 async def telemetry(state: str) -> dict[str, Any]:
     if state not in ("on", "off"):
         raise HTTPException(status_code=400, detail={"error": f"state must be 'on' or 'off', got {state!r}"})
+    if state == "on" and SESSION.login_in_progress:
+        raise LoginInProgress("A human login is in progress; telemetry turns on by itself when it finishes.")
     return await SESSION.set_telemetry(state == "on")
 
 

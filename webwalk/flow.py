@@ -35,6 +35,8 @@ Manifest (`flow.yaml`)::
       ready_url: example.com/home          # a tab whose URL contains this is logged in
       wipe_profile: true                   # delete the browser profile first (default false)
       token_hosts: [api.example.com]       # wait until these were seen carrying a bearer token
+      op: true                             # offer to type 1Password credentials (asked at the
+                                           # server's terminal); or {item: "<title or id>"}
     plugins:                               # omit entirely for a pure-data flow
       server:   webwalk.flows.scw.observers          # → WEBWALK_SERVER_PLUGINS
       subflows: webwalk.flows.scw.reader:build_subflows
@@ -266,7 +268,16 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> No
     if begun.get("error"):
         typer.echo(json.dumps(begun, indent=2), err=True)
         raise typer.Exit(1)
-    typer.echo(f"Login tab opened (profile wiped: {do_wipe}). Waiting for a human to log in...", err=True)
+    typer.echo(f"Login tab opened (profile wiped: {do_wipe}).", err=True)
+
+    op = cfg.get("op")
+    if op:
+        opts = op if isinstance(op, dict) else {}
+        typer.echo("Asking at the server's terminal whether to log in from 1Password...", err=True)
+        filled = _call("/session/login/fill", timeout=300.0,
+                       json={"item": opts.get("item"), "submit": bool(opts.get("submit", True))})
+        typer.echo(f"1Password: {json.dumps(filled)}", err=True)
+    typer.echo("Waiting for the login to finish (a human can complete or do it by hand in that tab)...", err=True)
 
     body = {"ready_url": cfg["ready_url"], "token_hosts": list(cfg.get("token_hosts") or [])}
     deadline = time.monotonic() + timeout

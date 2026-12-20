@@ -339,6 +339,33 @@ is observed before that. Some sites refuse a login typed into a tab the driver
 has acted on, or block a profile until its site data is cleared; this covers
 both. `--wipe/--no-wipe` overrides the flow for one run.
 
+From `login` until the logged-in page is reached, the browser is locked: every
+verb that could look at or act on it (observe, step, eval, fetch, cookies,
+network, windows, connect, telemetry on) answers `423 login_in_progress`. The
+login's network traffic is discarded before telemetry opens. `login-cancel`
+closes the login tab and unlocks.
+
+**Logging in from 1Password.** Add `op: true` (or `op: {item: "<title or id>"}`)
+to the `login:` block and the server offers to type the credentials itself:
+
+1. It needs the `op` CLI on its PATH, signed in (desktop-app integration or a
+   service account). Without it, the login simply stays manual.
+2. It waits for the login tab to be on the host of `login.url` and show a
+   username or password field.
+3. It lists Login items whose **own website in 1Password** covers that host. A
+   flow can narrow the choice with `item`, but cannot point a credential at a
+   site the item isn't for.
+4. It asks at the server's terminal, naming the tab's host and the item. Only a
+   `y` there proceeds (several matches: pick by number).
+5. It types the username and password into that tab over a direct DevTools
+   connection (no script runs in the page) and presses Enter. Username-then-
+   password pages are handled. A code prompt after that is left to the human.
+
+The client gets back only what happened (`filled`, the item's title), never a
+credential. `login-fields` lists the login tab's inputs (attributes, never
+values) and which ones would be typed into, for when a site's form isn't found.
+Chrome's own password saving is switched off.
+
 (The `~/.local/share/trainee-sim` data dir keeps its old name so an existing
 logged-in browser profile survives the rename.)
 

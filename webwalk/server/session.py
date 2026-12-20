@@ -21,6 +21,7 @@ worker thread with asyncio.to_thread to keep the FastAPI event loop responsive.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shutil
@@ -31,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from webwalk.server.capture import Capture
+from webwalk.server.cdp import CDPError, TabCDP, find_inputs, insert_text, pick_login_fields, press_enter
 from webwalk.server.config import SETTINGS
 from webwalk.server.recorder import NetworkRecorder
 
@@ -42,6 +44,10 @@ logger = structlog.get_logger()
 
 class NotConnected(RuntimeError):
     """An observation/action was attempted before the browser was connected."""
+
+
+class LoginInProgress(RuntimeError):
+    """A human login is under way; the browser is off limits until it finishes."""
 
 
 class ActionFailed(RuntimeError):
@@ -96,6 +102,12 @@ class BrowserSession:
         # sent there. Server-side only: used to authorize in-page fetches and
         # never returned to a client. See _remember_bearers.
         self._bearers: dict[str, str] = {}
+        # Set from `login_begin` until the login tab reaches its logged-in URL (or
+        # the login is cancelled). While set, every verb that could look at or act
+        # on the browser is refused, so a client can never read a password off the
+        # login page or out of its network traffic. See the login handoff below.
+        self._login: dict[str, Any] | None = None
+        self._filling = False
         self.capture = Capture(SETTINGS.captures_dir, enabled=False)
         # Sibling to `capture`: records the training's API traffic, gated by the
         # same telemetry flag. See docs/network-capture-design.md.
@@ -143,6 +155,11 @@ class BrowserSession:
         # Reuse a persistent profile so cookies/device-trust survive restarts and
         # we don't re-run the whole login every time the server bounces.
         options.add_argument(f"--user-data-dir={SETTINGS.browser_profile_dir}")
+        # Never save or autofill passwords: a saved one could later be read off a
+        # login page by an ordinary browser verb.
+        options.add_experimental_option(
+            "prefs", {"credentials_enable_service": False, "profile.password_manager_enabled": False}
+        )
         logger.info("launching_local_chrome", profile=str(SETTINGS.browser_profile_dir))
         return webdriver.Chrome(options=options)
 
@@ -179,6 +196,7 @@ class BrowserSession:
         Telemetry stays OFF here by design: the human completes auth and loads
         the training in the headed window with nothing observed.
         """
+        self._refuse_during_login()
         async with self._lock:
             SETTINGS.ensure_dirs()
             # Discard a dead driver (browser was closed) before reusing it.
@@ -233,13 +251,26 @@ class BrowserSession:
         except Exception:
             return False
 
-    async def _ready(self) -> WebDriver:
+    def _refuse_during_login(self) -> None:
+        if self._login is not None:
+            raise LoginInProgress(
+                "A human login is in progress, so the browser is off limits. It ends when the login tab "
+                "reaches its logged-in page; `login-cancel` abandons it."
+            )
+
+    @property
+    def login_in_progress(self) -> bool:
+        return self._login is not None
+
+    async def _ready(self, during_login: bool = False) -> WebDriver:
         """Driver focused on a live window, or a clean NotConnected if it's gone.
 
         The single guard every observation/action runs first. If the browser was
         closed we drop the dead driver (so status is honest and the next
         `connect` rebuilds) and surface a 499, not a 500.
         """
+        if not during_login:
+            self._refuse_during_login()
         driver = self._require()
         if not await asyncio.to_thread(self._focus_live_window, driver):
             await self.shutdown()
@@ -269,9 +300,11 @@ class BrowserSession:
             "network_buffered": len(self.network.peek()),
             # Hosts we hold a captured bearer token for (names only, never values).
             "auth_hosts": sorted(self._bearers),
+            "login_in_progress": self._login is not None,
         }
 
     async def shutdown(self) -> None:
+        self._login = None
         if self._driver is not None:
             try:
                 await asyncio.to_thread(self._driver.quit)
@@ -298,14 +331,27 @@ class BrowserSession:
             time.sleep(0.5)  # Chrome can take a moment to release its files after quit
         raise RuntimeError(f"Could not remove the browser profile at {profile}; is another Chrome using it?")
 
+    def _open_login_tab_sync(self, driver: WebDriver, url: str, close: str | None) -> str:
+        if close:
+            with contextlib.suppress(Exception):  # already closed by the human
+                driver.execute_cdp_cmd("Target.closeTarget", {"targetId": close})
+        # A new tab created by the browser itself; the driver's focus (and so
+        # everything it injects) stays on the tab it already had.
+        return driver.execute_cdp_cmd("Target.createTarget", {"url": url})["targetId"]
+
     async def login_begin(self, url: str, wipe: bool = False) -> dict[str, Any]:
-        """Open `url` in a fresh tab for the human to log in. Telemetry goes OFF."""
+        """Open `url` in a fresh tab for a login. Telemetry goes OFF and the browser
+        is locked to clients until `login_poll` sees the logged-in page."""
         if wipe and SETTINGS.webdriver_url:
             raise ValueError("wipe is only supported for a locally launched browser, not a remote WebDriver")
+        if self._filling:
+            raise ValueError("a credential fill is waiting on the server's terminal; answer it first")
         async with self._lock:
             await self.set_telemetry(False)
+            previous = self._login["target"] if self._login else None
             if self._driver is not None and (wipe or not await asyncio.to_thread(self._driver_alive, self._driver)):
                 await self.shutdown()
+                previous = None
             if wipe:
                 await asyncio.to_thread(self._wipe_profile_sync)
                 self._bearers.clear()
@@ -313,16 +359,149 @@ class BrowserSession:
             SETTINGS.ensure_dirs()
             if self._driver is None:
                 self._driver = await asyncio.to_thread(self._build_driver)
-            driver = self._driver
-            # A new tab created by the browser itself; the driver's focus (and so
-            # everything it injects) stays on the tab it already had.
-            await asyncio.to_thread(driver.execute_cdp_cmd, "Target.createTarget", {"url": url})
+            target = await asyncio.to_thread(self._open_login_tab_sync, self._driver, url, previous)
+            self._login = {"target": target, "url": url}
             return {
                 "status": "ok",
                 "wiped": wipe,
                 "telemetry": False,
-                "instructions": "Log in by hand in the tab that just opened. Nothing is observed until you are in.",
+                "instructions": "A login tab is open on the server. Nothing is observed until it is logged in.",
             }
+
+    async def login_cancel(self) -> dict[str, Any]:
+        """Abandon a login: close its tab (it may hold a typed password) and unlock."""
+        if self._filling:
+            raise ValueError("a credential fill is waiting on the server's terminal; answer it first")
+        login, self._login = self._login, None
+        if login and self._driver is not None:
+            with contextlib.suppress(Exception):  # the human may have closed it already
+                params = {"targetId": login["target"]}
+                await asyncio.to_thread(self._driver.execute_cdp_cmd, "Target.closeTarget", params)
+        return {"status": "ok", "cancelled": login is not None}
+
+    def _login_tab_sync(self, driver: WebDriver) -> tuple[TabCDP, str]:
+        """A direct DevTools connection to the login tab, and that tab's current URL."""
+        assert self._login is not None
+        target = self._login["target"]
+        infos = driver.execute_cdp_cmd("Target.getTargets", {}).get("targetInfos", [])
+        info = next((t for t in infos if t.get("targetId") == target), None)
+        if info is None:
+            raise ValueError("the login tab was closed; run `login` again")
+        address = (driver.capabilities.get("goog:chromeOptions") or {}).get("debuggerAddress")
+        if not address:
+            raise ValueError("this browser exposes no DevTools address (remote WebDriver?)")
+        return TabCDP(address, target), info.get("url") or ""
+
+    def _describe_login_sync(self, driver: WebDriver) -> dict[str, Any]:
+        from urllib.parse import urlparse
+
+        cdp, url = self._login_tab_sync(driver)
+        with cdp:
+            inputs = find_inputs(cdp)
+        user, password = pick_login_fields(inputs)
+        return {
+            "host": urlparse(url).netloc,
+            "inputs": [{k: v for k, v in i.items() if k != "node"} for i in inputs],
+            "would_use": {"username": user and {k: user[k] for k in ("name", "id", "type")},
+                          "password": password and {k: password[k] for k in ("name", "id", "type")}},
+        }
+
+    async def login_describe(self) -> dict[str, Any]:
+        """The login tab's input fields (attributes only, never values)."""
+        if self._login is None:
+            raise ValueError("no login in progress; run `login` first")
+        driver = await self._ready(during_login=True)
+        return await asyncio.to_thread(self._describe_login_sync, driver)
+
+    def _await_login_form_sync(self, driver: WebDriver, wait_s: float) -> str:
+        """Block until the login tab is on the expected host and shows a field to
+        type into. Returns the tab's URL."""
+        from urllib.parse import urlparse
+
+        assert self._login is not None
+        want = urlparse(self._login["url"]).netloc
+        deadline = time.monotonic() + wait_s
+        seen = ""
+        while time.monotonic() < deadline:
+            cdp, url = self._login_tab_sync(driver)
+            with cdp:
+                seen = urlparse(url).netloc
+                if seen == want and any(pick_login_fields(find_inputs(cdp))):
+                    return url
+            time.sleep(1)
+        if seen != want:
+            raise ValueError(f"the login tab is on {seen or 'no page'}, not {want}; not typing credentials there")
+        raise ValueError("no username or password field appeared on the login page")
+
+    def _type_credentials_sync(self, driver: WebDriver, username: str, password: str, submit: bool) -> dict[str, bool]:
+        """Type into the login tab. Handles one page with both fields, and a
+        username page followed by a password page."""
+        done = {"username": False, "password": False}
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline and not done["password"]:
+            cdp, _ = self._login_tab_sync(driver)
+            with cdp:
+                user_field, pass_field = pick_login_fields(find_inputs(cdp))
+                typed = False
+                if user_field and not done["username"]:
+                    cdp.call("Page.bringToFront")
+                    insert_text(cdp, user_field["node"], username)
+                    done["username"] = typed = True
+                if pass_field:
+                    cdp.call("Page.bringToFront")
+                    insert_text(cdp, pass_field["node"], password)
+                    done["password"] = typed = True
+                if typed and submit:
+                    press_enter(cdp)
+            if not submit:
+                break
+            time.sleep(1.5)
+        return done
+
+    async def login_fill(self, item: str | None = None, submit: bool = True) -> dict[str, Any]:
+        """Offer to type 1Password credentials into the login tab.
+
+        Runs only during a login (so the browser is locked to clients), only on
+        the host `login_begin` opened, only with a Login item whose own website
+        covers that host, and only after a yes at the server's terminal. Returns
+        what happened; never a credential.
+        """
+        from webwalk.server import vault
+
+        if self._login is None:
+            raise ValueError("no login in progress; run `login` first")
+        if self._filling:
+            raise ValueError("a credential fill is already waiting on the server's terminal")
+        if not vault.op_available():
+            return {"filled": False, "reason": "op_not_installed"}
+        driver = await self._ready(during_login=True)
+        self._filling = True
+        try:
+            url = await asyncio.to_thread(self._await_login_form_sync, driver, 30.0)
+            from urllib.parse import urlparse
+
+            host = urlparse(url).netloc
+            items = await asyncio.to_thread(vault.find_login_items, host, item)
+            if not items:
+                return {"filled": False, "reason": "no_matching_item",
+                        "detail": f"no 1Password Login item whose website covers {host}"
+                                  + (f" and is named {item!r}" if item else "")}
+            chosen = await asyncio.to_thread(vault.choose_item, url, items)
+            if chosen is None:
+                return {"filled": False, "reason": "declined_at_terminal"}
+            # The human may have taken a while: make sure the tab is still where it was.
+            await asyncio.to_thread(self._await_login_form_sync, driver, 5.0)
+            username, password = await asyncio.to_thread(vault.read_credentials, chosen)
+            try:
+                done = await asyncio.to_thread(self._type_credentials_sync, driver, username, password, submit)
+            finally:
+                del username, password
+            logger.info("login_credentials_typed", item=chosen["title"], host=host, **done)
+            return {"filled": done["password"], "typed": done, "item": chosen["title"], "submitted": submit}
+        except (vault.VaultError, CDPError) as exc:
+            return {"filled": False, "reason": "error", "detail": str(exc)}
+        finally:
+            self._filling = False
 
     def _find_ready_tab_sync(self, driver: WebDriver, ready_url: str) -> dict[str, Any]:
         """Is some tab at the logged-in URL? If so, move the driver's focus to it."""
@@ -339,20 +518,22 @@ class BrowserSession:
         return {"found": True, "tabs": len(pages), "url": hit.get("url")}
 
     async def login_poll(self, ready_url: str, token_hosts: list[str] | None = None) -> dict[str, Any]:
-        """One look at whether the human is in. Call repeatedly.
+        """One look at whether the login has finished. Call repeatedly.
 
         `waiting_for_login` until a tab's URL contains `ready_url`; then the driver
-        focuses that tab and telemetry goes on. `waiting_for_token` while any of
-        `token_hosts` has not yet been seen carrying a bearer token; else `ready`.
+        focuses that tab, telemetry goes on (discarding the login's traffic first)
+        and the browser is unlocked. `waiting_for_token` while any of `token_hosts`
+        has not yet been seen carrying a bearer token; else `ready`.
         """
-        driver = await self._ready()
+        driver = await self._ready(during_login=True)
         found = await asyncio.to_thread(self._find_ready_tab_sync, driver, ready_url)
-        if not found["found"]:
+        if not found["found"] or self._filling:
             return {"state": "waiting_for_login", "tabs": found["tabs"], "telemetry": self.capture.enabled}
         if not self.capture.enabled:
             await self.set_telemetry(True)  # drains the backlog, which also notes bearer tokens
         else:
             await asyncio.to_thread(self._pump_network_sync, driver)
+        self._login = None
         missing = [h for h in (token_hosts or []) if h not in self._bearers]
         return {
             "state": "waiting_for_token" if missing else "ready",
@@ -571,6 +752,7 @@ class BrowserSession:
         events from the last N seconds — handy right after doing a thing to see
         just that thing's traffic (times are wall-clock, ws frames included).
         """
+        self._refuse_during_login()
         import time
 
         stats = self.network.stats()
