@@ -30,6 +30,11 @@ Manifest (`flow.yaml`)::
       missions: data/missions.yaml         # flow-specific extras, optional
       challenges: data/challenges.yaml
       coding_labs: data/coding-labs.yaml
+    login:                                 # optional: how `login` hands off to a human
+      url: https://example.com/login       # opened in a fresh tab the driver never drives
+      ready_url: example.com/home          # a tab whose URL contains this is logged in
+      wipe_profile: true                   # delete the browser profile first (default false)
+      token_hosts: [api.example.com]       # wait until these were seen carrying a bearer token
     plugins:                               # omit entirely for a pure-data flow
       server:   webwalk.flows.scw.observers          # → WEBWALK_SERVER_PLUGINS
       subflows: webwalk.flows.scw.reader:build_subflows
@@ -80,6 +85,7 @@ class Flow:
     subflow_factory: SubFlowFactory | None = None          # None → a plain page-state walk
     cli_register: CliRegister | None = None                # None → only the generic verbs
     root: Path | None = None                               # the flow directory (manifest location)
+    login: dict[str, Any] | None = None                    # how a human logs in; see do_login
 
     @property
     def states_path(self) -> Path:
@@ -132,6 +138,7 @@ def load_flow(path: str | Path) -> Flow:
         subflow_factory=_import_attr(subflows) if subflows else None,
         cli_register=_import_attr(cli) if cli else None,
         root=root,
+        login=doc.get("login"),
     )
 
 
@@ -238,6 +245,52 @@ def do_run(flow: Flow, *, to: str = "", window: str = "", once: bool = False,
     )
 
 
+def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> None:
+    """Hand a login to the human and block until they are in.
+
+    Driven by the flow's `login:` block. Optionally wipes the browser profile,
+    opens the login page in a fresh tab (the driver stays on its own), then polls
+    until some tab reaches `ready_url`; at that point the server focuses that tab
+    and turns telemetry on. Nothing is observed before then.
+    """
+    import time
+
+    from webwalk.cli._shared import _call
+
+    cfg = flow.login or {}
+    if not cfg.get("url") or not cfg.get("ready_url"):
+        typer.echo(f"Flow {flow.id!r} has no `login:` block with `url` and `ready_url`.", err=True)
+        raise typer.Exit(1)
+    do_wipe = bool(cfg.get("wipe_profile", False)) if wipe is None else wipe
+    begun = _call("/session/login/begin", json={"url": cfg["url"], "wipe": do_wipe})
+    if begun.get("error"):
+        typer.echo(json.dumps(begun, indent=2), err=True)
+        raise typer.Exit(1)
+    typer.echo(f"Login tab opened (profile wiped: {do_wipe}). Waiting for a human to log in...", err=True)
+
+    body = {"ready_url": cfg["ready_url"], "token_hosts": list(cfg.get("token_hosts") or [])}
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    announced = ""
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        last = _call("/session/login/poll", json=body)
+        state = last.get("state", "")
+        if state == "ready":
+            typer.echo(json.dumps(last, indent=2))
+            return
+        if state != announced:
+            announced = state
+            if state == "waiting_for_token":
+                typer.echo(
+                    f"Logged in; waiting for the page to call {last.get('missing_token_hosts')}. "
+                    "If this stalls, have the human click something that loads data.",
+                    err=True,
+                )
+    typer.echo(json.dumps({"timed_out": True, **last}, indent=2))
+    raise typer.Exit(1)
+
+
 def do_graph(flow: Flow, out: str = "") -> None:
     """Generate/refresh the flow's kge graph: the state layer (navigation) plus,
     if the flow ships a `data/model.yaml`, the data-model layer (endpoints +
@@ -285,6 +338,14 @@ def bind_flow_commands(app: typer.Typer, flow: Flow) -> None:
         """Emit this flow's state graph as a kge knowledge graph (browse it in kge)."""
         do_graph(flow, out)
 
+    @app.command()
+    def login(
+        timeout: Annotated[float, typer.Option(help="Seconds to wait for the human")] = 540.0,
+        wipe: Annotated[bool | None, typer.Option("--wipe/--no-wipe", help="Override the flow's wipe_profile")] = None,
+    ) -> None:
+        """Open the flow's login page for a human, wait until they're in, then attach."""
+        do_login(flow, timeout, wipe)
+
 
 # Module-level so Typer's `get_type_hints` can resolve it inside the annotations
 # below (under `from __future__ import annotations`, annotation strings are
@@ -322,6 +383,15 @@ def add_generic_flow_commands(app: typer.Typer) -> None:
     ) -> None:
         """Emit a flow's state graph as a kge knowledge graph (browse it in kge)."""
         do_graph(resolve(flow), out)
+
+    @app.command()
+    def login(
+        flow: Annotated[str, _FLOW_OPT],
+        timeout: Annotated[float, typer.Option(help="Seconds to wait for the human")] = 540.0,
+        wipe: Annotated[bool | None, typer.Option("--wipe/--no-wipe", help="Override the flow's wipe_profile")] = None,
+    ) -> None:
+        """Open a flow's login page for a human, wait until they're in, then attach."""
+        do_login(resolve(flow), timeout, wipe)
 
 
 def run_flow_cli(flow: Flow) -> None:

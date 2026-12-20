@@ -319,6 +319,26 @@ Env vars keep the `TS_` prefix for continuity (they predate the rename). Key one
 | `TS_NETWORK_MAX_EVENTS` | Ring-buffer cap on retained events | 500 |
 | `TS_NETWORK_MAX_BODY` | Per-body truncation cap (bytes) | 65536 |
 
+### Handing a login to a human
+
+A flow can say how its site is logged in to, in `flow.yaml`:
+
+```yaml
+login:
+  url: https://example.com/login   # opened in a fresh tab the driver never drives
+  ready_url: example.com/home      # a tab whose URL contains this is logged in
+  wipe_profile: true               # delete the browser profile first (default false)
+  token_hosts: [api.example.com]   # also wait until these were seen carrying a bearer token
+```
+
+`webwalk login --flow <flow>` then (optionally) deletes the browser profile,
+launches Chrome, opens `url` in a new tab and blocks. The human logs in there.
+The server watches tab URLs from outside the page (no script is injected), and
+when one reaches `ready_url` it focuses that tab and turns telemetry on. Nothing
+is observed before that. Some sites refuse a login typed into a tab the driver
+has acted on, or block a profile until its site data is cleared; this covers
+both. `--wipe/--no-wipe` overrides the flow for one run.
+
 (The `~/.local/share/trainee-sim` data dir keeps its old name so an existing
 logged-in browser profile survives the rename.)
 

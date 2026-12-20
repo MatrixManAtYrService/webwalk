@@ -23,6 +23,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -276,6 +278,89 @@ class BrowserSession:
             except Exception as exc:
                 logger.warning("driver_quit_failed", error=str(exc))
             self._driver = None
+
+    # --- human login handoff ---
+    #
+    # Some sites refuse a login typed into a tab the driver has acted on, and some
+    # block a profile they have flagged until its site data is cleared. So a login
+    # is handed to the human in a tab the driver never drives: optionally wipe the
+    # profile, launch, open the login page in a NEW tab (the driver stays on its
+    # own blank one), and then watch tab URLs from outside the page (CDP target
+    # list, no script injected) until one reaches the logged-in URL. Only then do
+    # we focus that tab and open the telemetry gate.
+
+    def _wipe_profile_sync(self) -> None:
+        profile = SETTINGS.browser_profile_dir
+        for _ in range(10):
+            shutil.rmtree(profile, ignore_errors=True)
+            if not profile.exists():
+                return
+            time.sleep(0.5)  # Chrome can take a moment to release its files after quit
+        raise RuntimeError(f"Could not remove the browser profile at {profile}; is another Chrome using it?")
+
+    async def login_begin(self, url: str, wipe: bool = False) -> dict[str, Any]:
+        """Open `url` in a fresh tab for the human to log in. Telemetry goes OFF."""
+        if wipe and SETTINGS.webdriver_url:
+            raise ValueError("wipe is only supported for a locally launched browser, not a remote WebDriver")
+        async with self._lock:
+            await self.set_telemetry(False)
+            if self._driver is not None and (wipe or not await asyncio.to_thread(self._driver_alive, self._driver)):
+                await self.shutdown()
+            if wipe:
+                await asyncio.to_thread(self._wipe_profile_sync)
+                self._bearers.clear()
+                logger.info("browser_profile_wiped", profile=str(SETTINGS.browser_profile_dir))
+            SETTINGS.ensure_dirs()
+            if self._driver is None:
+                self._driver = await asyncio.to_thread(self._build_driver)
+            driver = self._driver
+            # A new tab created by the browser itself; the driver's focus (and so
+            # everything it injects) stays on the tab it already had.
+            await asyncio.to_thread(driver.execute_cdp_cmd, "Target.createTarget", {"url": url})
+            return {
+                "status": "ok",
+                "wiped": wipe,
+                "telemetry": False,
+                "instructions": "Log in by hand in the tab that just opened. Nothing is observed until you are in.",
+            }
+
+    def _find_ready_tab_sync(self, driver: WebDriver, ready_url: str) -> dict[str, Any]:
+        """Is some tab at the logged-in URL? If so, move the driver's focus to it."""
+        infos = driver.execute_cdp_cmd("Target.getTargets", {}).get("targetInfos", [])
+        pages = [t for t in infos if t.get("type") == "page"]
+        hit = next((t for t in pages if ready_url in (t.get("url") or "")), None)
+        if hit is None:
+            return {"found": False, "tabs": len(pages)}
+        handle = next((h for h in driver.window_handles if h.split("CDwindow-", 1)[-1] == hit["targetId"]), None)
+        if handle is None:
+            return {"found": False, "tabs": len(pages)}
+        if driver.current_window_handle != handle:
+            driver.switch_to.window(handle)
+        return {"found": True, "tabs": len(pages), "url": hit.get("url")}
+
+    async def login_poll(self, ready_url: str, token_hosts: list[str] | None = None) -> dict[str, Any]:
+        """One look at whether the human is in. Call repeatedly.
+
+        `waiting_for_login` until a tab's URL contains `ready_url`; then the driver
+        focuses that tab and telemetry goes on. `waiting_for_token` while any of
+        `token_hosts` has not yet been seen carrying a bearer token; else `ready`.
+        """
+        driver = await self._ready()
+        found = await asyncio.to_thread(self._find_ready_tab_sync, driver, ready_url)
+        if not found["found"]:
+            return {"state": "waiting_for_login", "tabs": found["tabs"], "telemetry": self.capture.enabled}
+        if not self.capture.enabled:
+            await self.set_telemetry(True)  # drains the backlog, which also notes bearer tokens
+        else:
+            await asyncio.to_thread(self._pump_network_sync, driver)
+        missing = [h for h in (token_hosts or []) if h not in self._bearers]
+        return {
+            "state": "waiting_for_token" if missing else "ready",
+            "url": found["url"],
+            "telemetry": self.capture.enabled,
+            "auth_hosts": sorted(self._bearers),
+            "missing_token_hosts": missing,
+        }
 
     # --- windows / tabs ---
     #

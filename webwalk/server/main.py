@@ -91,6 +91,32 @@ async def session_shutdown() -> dict[str, Any]:
     return {"status": "ok"}
 
 
+# --- human login handoff ---
+
+
+class LoginBeginBody(BaseModel):
+    url: str
+    wipe: bool = False  # delete the browser profile first (local browser only)
+
+
+class LoginPollBody(BaseModel):
+    ready_url: str  # a tab whose URL contains this is logged in
+    token_hosts: list[str] = []  # hosts that must have been seen carrying a bearer token
+
+
+@app.post("/session/login/begin")
+async def session_login_begin(body: LoginBeginBody) -> dict[str, Any]:
+    try:
+        return await SESSION.login_begin(body.url, wipe=body.wipe)
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
+
+
+@app.post("/session/login/poll")
+async def session_login_poll(body: LoginPollBody) -> dict[str, Any]:
+    return await SESSION.login_poll(body.ready_url, body.token_hosts)
+
+
 # --- windows / tabs ---
 
 
