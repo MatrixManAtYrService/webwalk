@@ -114,6 +114,12 @@ class BrowserSession:
             # Chrome). All speak CDP, so network capture behaves identically.
             options.binary_location = SETTINGS.browser_binary
 
+        if SETTINGS.hide_automation:
+            # See config.hide_automation. The blink feature is what sets
+            # navigator.webdriver; the excluded switch is what shows the infobar.
+            options.add_argument("--disable-blink-features=AutomationControlled")
+            options.add_experimental_option("excludeSwitches", ["enable-automation"])
+
         if SETTINGS.network_capture:
             # Network capture rides on Chrome's performance log: a pull-based
             # stream of CDP Network.* events we drain per snapshot. It must be

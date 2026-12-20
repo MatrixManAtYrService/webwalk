@@ -312,6 +312,7 @@ Env vars keep the `TS_` prefix for continuity (they predate the rename). Key one
 | `TS_BROWSER_PROFILE` | Override the persistent Chrome profile dir | `$TS_DATA_DIR/browser-profile` |
 | `TS_BROWSER_BINARY` | Chromium-family binary to drive | *(default Chrome)* |
 | `TS_HEADLESS` | Headless browser (unattended replay only) | off |
+| `TS_HIDE_AUTOMATION` | Launch Chrome without its automation markers (`navigator.webdriver`, the infobar), for sites that refuse automated browsers | off |
 | `TS_TIMEOUT` | Client HTTP timeout (seconds) | 120 |
 | `TS_NETWORK_CAPTURE` | Enable Chrome's perf log for network capture | on |
 | `TS_NETWORK_HOSTS` | Comma-sep host substrings to record (empty = all) | *(empty)* |

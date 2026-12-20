@@ -53,6 +53,13 @@ class Settings:
     # CDP, so network capture works the same across them.
     browser_binary: str = os.environ.get("TS_BROWSER_BINARY", "")
 
+    # Launch Chrome without the flags that mark it as automated: no
+    # `navigator.webdriver`, no "controlled by automated test software" bar. Some
+    # sites refuse to log in a browser that carries them, even with a human at the
+    # keyboard. Off by default; only for sites and accounts you're entitled to
+    # automate. Local launches only (a remote Grid configures its own browser).
+    hide_automation: bool = field(default_factory=lambda: _env_flag("TS_HIDE_AUTOMATION", False))
+
     # Where the browser starts — the training entry point / login page. The
     # human drives auth from here before telemetry is turned on.
     start_url: str = os.environ.get("TS_START_URL", "about:blank")
