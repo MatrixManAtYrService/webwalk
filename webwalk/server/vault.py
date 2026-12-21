@@ -85,6 +85,15 @@ def ask_terminal(lines: list[str], question: str, wait_s: float = 180.0) -> str:
         return answer
 
 
+def tell_terminal(lines: list[str]) -> None:
+    """Print a notice on the server's controlling terminal, if it has one."""
+    try:
+        with open("/dev/tty", "w") as tty:
+            tty.write("\n" + "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
 def choose_item(tab_url: str, items: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Ask the person at the terminal whether (and with which item) to log in."""
     host = urlparse(tab_url).netloc

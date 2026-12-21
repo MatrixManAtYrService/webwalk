@@ -481,6 +481,12 @@ class BrowserSession:
             from urllib.parse import urlparse
 
             host = urlparse(url).netloc
+            vault.tell_terminal([
+                "== login request ==",
+                f"  Looking in 1Password for a login for {host}.",
+                "  1Password may ask you to authorize `op` (Touch ID or a dialog) - approve it,",
+                "  then answer the question that appears here.",
+            ])
             items = await asyncio.to_thread(vault.find_login_items, host, item)
             if not items:
                 return {"filled": False, "reason": "no_matching_item",
