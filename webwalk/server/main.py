@@ -122,6 +122,16 @@ class LoginFillBody(BaseModel):
     submit: bool = True
 
 
+class LoginAuthorizeBody(BaseModel):
+    url: str
+    item: str | None = None
+
+
+@app.post("/session/login/authorize")
+async def session_login_authorize(body: LoginAuthorizeBody) -> dict[str, Any]:
+    return await SESSION.login_authorize(body.url, body.item)
+
+
 @app.post("/session/login/fill")
 async def session_login_fill(body: LoginFillBody | None = None) -> dict[str, Any]:
     body = body or LoginFillBody()

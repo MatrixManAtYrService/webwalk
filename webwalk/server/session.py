@@ -108,6 +108,9 @@ class BrowserSession:
         # login page or out of its network traffic. See the login handoff below.
         self._login: dict[str, Any] | None = None
         self._filling = False
+        # 1Password items found by `login_authorize` (ids and titles, no secrets),
+        # so the lookup and its authorization dialog happen before Chrome opens.
+        self._login_items: dict[str, Any] | None = None
         self.capture = Capture(SETTINGS.captures_dir, enabled=False)
         # Sibling to `capture`: records the training's API traffic, gated by the
         # same telemetry flag. See docs/network-capture-design.md.
@@ -368,6 +371,34 @@ class BrowserSession:
                 "instructions": "A login tab is open on the server. Nothing is observed until it is logged in.",
             }
 
+    async def login_authorize(self, url: str, item: str | None = None) -> dict[str, Any]:
+        """Before the browser opens: find the 1Password logins for `url`'s host.
+
+        This is the call that makes 1Password ask the human to authorize `op`, and
+        doing it first keeps that dialog from landing behind a freshly launched
+        Chrome. Returns counts only.
+        """
+        from urllib.parse import urlparse
+
+        from webwalk.server import vault
+
+        self._login_items = None
+        if not vault.op_available():
+            return {"op": False, "reason": "op_not_installed"}
+        host = urlparse(url).netloc
+        vault.tell_terminal([
+            "== login request ==",
+            f"  Looking in 1Password for a login for {host}.",
+            "  If 1Password asks you to authorize `op` (Touch ID or a dialog), approve it.",
+            "  The browser opens after that, and then a question appears here.",
+        ])
+        try:
+            items = await asyncio.to_thread(vault.find_login_items, host, item)
+        except vault.VaultError as exc:
+            return {"op": True, "matching_items": 0, "reason": "error", "detail": str(exc)}
+        self._login_items = {"host": host, "item": item, "items": items}
+        return {"op": True, "matching_items": len(items)}
+
     async def login_cancel(self) -> dict[str, Any]:
         """Abandon a login: close its tab (it may hold a typed password) and unlock."""
         if self._filling:
@@ -481,13 +512,17 @@ class BrowserSession:
             from urllib.parse import urlparse
 
             host = urlparse(url).netloc
-            vault.tell_terminal([
-                "== login request ==",
-                f"  Looking in 1Password for a login for {host}.",
-                "  1Password may ask you to authorize `op` (Touch ID or a dialog) - approve it,",
-                "  then answer the question that appears here.",
-            ])
-            items = await asyncio.to_thread(vault.find_login_items, host, item)
+            found, self._login_items = self._login_items, None
+            if found and found["host"] == host and found["item"] == item:
+                items = found["items"]
+            else:
+                vault.tell_terminal([
+                    "== login request ==",
+                    f"  Looking in 1Password for a login for {host}.",
+                    "  If 1Password asks you to authorize `op` (Touch ID or a dialog), approve it,",
+                    "  then answer the question that appears here.",
+                ])
+                items = await asyncio.to_thread(vault.find_login_items, host, item)
             if not items:
                 return {"filled": False, "reason": "no_matching_item",
                         "detail": f"no 1Password Login item whose website covers {host}"

@@ -264,16 +264,25 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> No
         typer.echo(f"Flow {flow.id!r} has no `login:` block with `url` and `ready_url`.", err=True)
         raise typer.Exit(1)
     do_wipe = bool(cfg.get("wipe_profile", False)) if wipe is None else wipe
+    # 1Password first, browser second: the lookup is what makes 1Password ask the
+    # human to authorize `op`, and a Chrome launching at that moment hides the dialog.
+    op = cfg.get("op")
+    opts = op if isinstance(op, dict) else {}
+    use_op = False
+    if op:
+        typer.echo("Looking up the login in 1Password on the server (it may ask for authorization there)...", err=True)
+        found = _call("/session/login/authorize", timeout=180.0, json={"url": cfg["url"], "item": opts.get("item")})
+        typer.echo(f"1Password: {json.dumps(found)}", err=True)
+        use_op = bool(found.get("matching_items"))
+
     begun = _call("/session/login/begin", json={"url": cfg["url"], "wipe": do_wipe})
     if begun.get("error"):
         typer.echo(json.dumps(begun, indent=2), err=True)
         raise typer.Exit(1)
     typer.echo(f"Login tab opened (profile wiped: {do_wipe}).", err=True)
 
-    op = cfg.get("op")
-    if op:
-        opts = op if isinstance(op, dict) else {}
-        typer.echo("Asking at the server's terminal whether to log in from 1Password...", err=True)
+    if use_op:
+        typer.echo("Asking at the server's terminal whether to type the credentials...", err=True)
         filled = _call("/session/login/fill", timeout=300.0,
                        json={"item": opts.get("item"), "submit": bool(opts.get("submit", True))})
         typer.echo(f"1Password: {json.dumps(filled)}", err=True)
