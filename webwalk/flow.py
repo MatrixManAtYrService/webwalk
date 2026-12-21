@@ -33,7 +33,9 @@ Manifest (`flow.yaml`)::
     login:                                 # optional: how `login` hands off to a human
       url: https://example.com/login       # opened in a fresh tab the driver never drives
       ready_url: example.com/home          # a tab whose URL contains this is logged in
-      wipe_profile: true                   # delete the browser profile first (default false)
+      wipe_profile: true                   # delete the browser profile first (default false);
+                                           # keep_extensions: clear all site data but keep
+                                           # installed extensions (a password manager's)
       token_hosts: [api.example.com]       # wait until these were seen carrying a bearer token
       op: true                             # offer to type 1Password credentials (asked at the
                                            # server's terminal); or {item: "<title or id>",
@@ -264,7 +266,7 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None, manua
     if not cfg.get("url") or not cfg.get("ready_url"):
         typer.echo(f"Flow {flow.id!r} has no `login:` block with `url` and `ready_url`.", err=True)
         raise typer.Exit(1)
-    do_wipe = bool(cfg.get("wipe_profile", False)) if wipe is None else wipe
+    do_wipe = cfg.get("wipe_profile", False) if wipe is None else wipe
     # 1Password first, browser second: the lookup is what makes 1Password ask the
     # human to authorize `op`, and a Chrome launching at that moment hides the dialog.
     op = cfg.get("op")

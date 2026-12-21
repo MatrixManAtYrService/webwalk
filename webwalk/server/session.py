@@ -27,6 +27,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -328,8 +329,49 @@ class BrowserSession:
     # list, no script injected) until one reaches the logged-in URL. Only then do
     # we focus that tab and open the telemetry gate.
 
-    def _wipe_profile_sync(self) -> None:
+    # What survives a "keep_extensions" wipe: installed extensions, their own
+    # storage, and the preference files that register them. Everything a website
+    # can write (cookies, local storage, IndexedDB, caches, service workers,
+    # history) goes. This is "clear all browsing data" with the password
+    # manager's extension still installed and signed in.
+    _KEEP_TOP = frozenset({"Local State", "First Run", "Last Version", "NativeMessagingHosts"})
+    _KEEP_IN_PROFILE = frozenset({
+        "Extensions", "Local Extension Settings", "Sync Extension Settings", "Managed Extension Settings",
+        "Extension State", "Extension Rules", "Extension Scripts", "Extension Cookies", "Extension Cookies-journal",
+        "Preferences", "Secure Preferences",
+    })
+
+    @staticmethod
+    def _remove(path: Path) -> None:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+    def _wipe_site_data_sync(self, profile: Path) -> None:
+        for top in list(profile.iterdir()):
+            if top.name in self._KEEP_TOP:
+                continue
+            if not (top.is_dir() and (top.name == "Default" or top.name.startswith("Profile "))):
+                self._remove(top)
+                continue
+            for entry in list(top.iterdir()):
+                if entry.name in self._KEEP_IN_PROFILE:
+                    continue
+                if entry.name == "IndexedDB" and entry.is_dir():
+                    for db in list(entry.iterdir()):  # extensions keep theirs here too
+                        if not db.name.startswith("chrome-extension_"):
+                            self._remove(db)
+                    continue
+                self._remove(entry)
+
+    def _wipe_profile_sync(self, keep_extensions: bool = False) -> None:
         profile = SETTINGS.browser_profile_dir
+        if keep_extensions:
+            if profile.exists():
+                self._wipe_site_data_sync(profile)
+            return
         for _ in range(10):
             shutil.rmtree(profile, ignore_errors=True)
             if not profile.exists():
@@ -345,9 +387,11 @@ class BrowserSession:
         # everything it injects) stays on the tab it already had.
         return driver.execute_cdp_cmd("Target.createTarget", {"url": url})["targetId"]
 
-    async def login_begin(self, url: str, wipe: bool = False) -> dict[str, Any]:
+    async def login_begin(self, url: str, wipe: bool | str = False) -> dict[str, Any]:
         """Open `url` in a fresh tab for a login. Telemetry goes OFF and the browser
         is locked to clients until `login_poll` sees the logged-in page."""
+        if wipe not in (False, True, "keep_extensions"):
+            raise ValueError(f"wipe must be true, false or 'keep_extensions', got {wipe!r}")
         if wipe and SETTINGS.webdriver_url:
             raise ValueError("wipe is only supported for a locally launched browser, not a remote WebDriver")
         if self._filling:
@@ -359,9 +403,9 @@ class BrowserSession:
                 await self.shutdown()
                 previous = None
             if wipe:
-                await asyncio.to_thread(self._wipe_profile_sync)
+                await asyncio.to_thread(self._wipe_profile_sync, wipe == "keep_extensions")
                 self._bearers.clear()
-                logger.info("browser_profile_wiped", profile=str(SETTINGS.browser_profile_dir))
+                logger.info("browser_profile_wiped", profile=str(SETTINGS.browser_profile_dir), mode=str(wipe))
             SETTINGS.ensure_dirs()
             if self._driver is None:
                 self._driver = await asyncio.to_thread(self._build_driver)

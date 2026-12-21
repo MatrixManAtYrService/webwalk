@@ -339,6 +339,12 @@ is observed before that. Some sites refuse a login typed into a tab the driver
 has acted on, or block a profile until its site data is cleared; this covers
 both. `--wipe/--no-wipe` overrides the flow for one run.
 
+`wipe_profile: keep_extensions` clears everything a website can write (cookies,
+local storage, IndexedDB, caches, service workers, history) but keeps installed
+extensions, their storage and the preference files that register them. Use it
+when the human logs in with a password manager's extension: install and sign in
+to the extension once in the server's Chrome, and it survives every wipe.
+
 From `login` until the logged-in page is reached, the browser is locked: every
 verb that could look at or act on it (observe, step, eval, fetch, cookies,
 network, windows, connect, telemetry on) answers `423 login_in_progress`. The

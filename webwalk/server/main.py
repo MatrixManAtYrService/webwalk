@@ -101,7 +101,7 @@ async def session_shutdown() -> dict[str, Any]:
 
 class LoginBeginBody(BaseModel):
     url: str
-    wipe: bool = False  # delete the browser profile first (local browser only)
+    wipe: bool | str = False  # true: delete the browser profile first; "keep_extensions": all but extensions
 
 
 class LoginPollBody(BaseModel):
