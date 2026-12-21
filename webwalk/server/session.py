@@ -111,6 +111,9 @@ class BrowserSession:
         # 1Password items found by `login_authorize` (ids and titles, no secrets),
         # so the lookup and its authorization dialog happen before Chrome opens.
         self._login_items: dict[str, Any] | None = None
+        # Digest of a credential we put on the clipboard and have yet to clear.
+        self._clipboard: str | None = None
+        self._clipboard_timer: asyncio.Task[None] | None = None
         self.capture = Capture(SETTINGS.captures_dir, enabled=False)
         # Sibling to `capture`: records the training's API traffic, gated by the
         # same telemetry flag. See docs/network-capture-design.md.
@@ -404,6 +407,7 @@ class BrowserSession:
         if self._filling:
             raise ValueError("a credential fill is waiting on the server's terminal; answer it first")
         login, self._login = self._login, None
+        await self._clear_clipboard()
         if login and self._driver is not None:
             with contextlib.suppress(Exception):  # the human may have closed it already
                 params = {"targetId": login["target"]}
@@ -489,8 +493,73 @@ class BrowserSession:
             time.sleep(1.5)
         return done
 
-    async def login_fill(self, item: str | None = None, submit: bool = True) -> dict[str, Any]:
-        """Offer to type 1Password credentials into the login tab.
+    async def _clear_clipboard(self) -> None:
+        from webwalk.server import vault
+
+        digest, self._clipboard = self._clipboard, None
+        if digest:
+            cleared = await asyncio.to_thread(vault.clipboard_clear, digest)
+            logger.info("clipboard_cleared" if cleared else "clipboard_already_changed")
+
+    async def _clear_clipboard_later(self, digest: str, after_s: float) -> None:
+        await asyncio.sleep(after_s)
+        if self._clipboard == digest:
+            await self._clear_clipboard()
+
+    def _login_tab_url_sync(self, driver: WebDriver, wait_s: float) -> str:
+        """The login tab's URL once it is on the expected host, read from the
+        browser's tab list: nothing connects to the tab itself."""
+        from urllib.parse import urlparse
+
+        assert self._login is not None
+        want = urlparse(self._login["url"]).netloc
+        deadline = time.monotonic() + wait_s
+        seen = ""
+        while True:
+            infos = driver.execute_cdp_cmd("Target.getTargets", {}).get("targetInfos", [])
+            info = next((t for t in infos if t.get("targetId") == self._login["target"]), None)
+            if info is None:
+                raise ValueError("the login tab was closed; run `login` again")
+            seen = urlparse(info.get("url") or "").netloc
+            if seen == want:
+                return info["url"]
+            if time.monotonic() >= deadline:
+                raise ValueError(f"the login tab is on {seen or 'no page'}, not {want}; not offering credentials there")
+            time.sleep(1)
+
+    async def _hand_over_by_clipboard(self, chosen: dict[str, Any]) -> dict[str, Any]:
+        """Username, then password, onto the clipboard for the human to paste."""
+        from webwalk.server import vault
+
+        username, password = await asyncio.to_thread(vault.read_credentials, chosen)
+        try:
+            self._clipboard = await asyncio.to_thread(vault.clipboard_set, username)
+            answer = await asyncio.to_thread(
+                vault.ask_terminal,
+                ["  The USERNAME is on the clipboard. Paste it into the login page."],
+                "Then press Enter here for the password (n to stop):",
+                {"", "n", "no"},
+            )
+            if answer != "":
+                await self._clear_clipboard()
+                return {"filled": False, "reason": "stopped_at_terminal", "method": "clipboard"}
+            self._clipboard = await asyncio.to_thread(vault.clipboard_set, password)
+        except BaseException:
+            await self._clear_clipboard()
+            raise
+        finally:
+            del username, password
+        vault.tell_terminal([
+            "  The PASSWORD is on the clipboard. Paste it and log in.",
+            "  It is cleared when the login completes, or in 90 seconds.",
+        ])
+        self._clipboard_timer = asyncio.create_task(self._clear_clipboard_later(self._clipboard, 90.0))
+        return {"filled": True, "method": "clipboard", "item": chosen["title"]}
+
+    async def login_fill(self, item: str | None = None, submit: bool = True, method: str = "type") -> dict[str, Any]:
+        """Offer 1Password credentials for the login tab: typed in by the server
+        (`method="type"`), or put on the clipboard for the human to paste
+        (`method="clipboard"`, which never connects to the tab).
 
         Runs only during a login (so the browser is locked to clients), only on
         the host `login_begin` opened, only with a Login item whose own website
@@ -503,12 +572,19 @@ class BrowserSession:
             raise ValueError("no login in progress; run `login` first")
         if self._filling:
             raise ValueError("a credential fill is already waiting on the server's terminal")
+        if method not in ("type", "clipboard"):
+            raise ValueError(f"method must be 'type' or 'clipboard', got {method!r}")
         if not vault.op_available():
             return {"filled": False, "reason": "op_not_installed"}
+        if method == "clipboard" and not vault.clipboard_available():
+            return {"filled": False, "reason": "no_clipboard_tool", "detail": "pbcopy/pbpaste not found on the server"}
         driver = await self._ready(during_login=True)
         self._filling = True
         try:
-            url = await asyncio.to_thread(self._await_login_form_sync, driver, 30.0)
+            if method == "clipboard":
+                url = await asyncio.to_thread(self._login_tab_url_sync, driver, 30.0)
+            else:
+                url = await asyncio.to_thread(self._await_login_form_sync, driver, 30.0)
             from urllib.parse import urlparse
 
             host = urlparse(url).netloc
@@ -527,9 +603,14 @@ class BrowserSession:
                 return {"filled": False, "reason": "no_matching_item",
                         "detail": f"no 1Password Login item whose website covers {host}"
                                   + (f" and is named {item!r}" if item else "")}
-            chosen = await asyncio.to_thread(vault.choose_item, url, items)
+            question = vault.CLIPBOARD_QUESTION if method == "clipboard" else vault.TYPE_QUESTION
+            chosen = await asyncio.to_thread(vault.choose_item, url, items, question)
             if chosen is None:
                 return {"filled": False, "reason": "declined_at_terminal", "matching_items": len(items)}
+            if method == "clipboard":
+                result = await self._hand_over_by_clipboard(chosen)
+                logger.info("login_credentials_on_clipboard", item=chosen["title"], host=host, done=result["filled"])
+                return result
             # The human may have taken a while: make sure the tab is still where it was.
             await asyncio.to_thread(self._await_login_form_sync, driver, 5.0)
             username, password = await asyncio.to_thread(vault.read_credentials, chosen)
@@ -612,6 +693,7 @@ class BrowserSession:
         else:
             await asyncio.to_thread(self._pump_network_sync, driver)
         self._login = None
+        await self._clear_clipboard()
         missing = [h for h in (token_hosts or []) if h not in self._bearers]
         return {
             "state": "waiting_for_token" if missing else "ready",

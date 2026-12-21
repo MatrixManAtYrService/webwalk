@@ -120,6 +120,7 @@ async def session_login_begin(body: LoginBeginBody) -> dict[str, Any]:
 class LoginFillBody(BaseModel):
     item: str | None = None  # 1Password item title or id; default: whichever item's website matches the tab
     submit: bool = True
+    method: str = "type"  # "type": the server types; "clipboard": the human pastes
 
 
 class LoginAuthorizeBody(BaseModel):
@@ -136,7 +137,7 @@ async def session_login_authorize(body: LoginAuthorizeBody) -> dict[str, Any]:
 async def session_login_fill(body: LoginFillBody | None = None) -> dict[str, Any]:
     body = body or LoginFillBody()
     try:
-        return await SESSION.login_fill(item=body.item, submit=body.submit)
+        return await SESSION.login_fill(item=body.item, submit=body.submit, method=body.method)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"error": str(exc)})
 

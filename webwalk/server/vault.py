@@ -9,6 +9,7 @@ and only then reads the username and password to type them into that tab.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -95,13 +96,14 @@ def _console() -> tuple[TextIO, TextIO, bool]:
     raise NoTerminal(f"the server has no terminal or usable stdin to ask for approval at (/dev/tty: {why})")
 
 
-def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float = 180.0) -> str:
+def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float = 180.0) -> str | None:
     """Show `lines` and ask `question` of the person at the server until the
     answer (lowercased) is one of `valid`.
 
     Keys pressed before the question appeared are thrown away (on a terminal), so
-    a stray Enter can't answer it. Returns "" if the person gave three unusable
-    answers or took longer than `wait_s` (a late yes is no longer meant).
+    a stray Enter can't answer it. Returns None if the person gave three unusable
+    answers or took longer than `wait_s` (a late yes is no longer meant). `valid`
+    may contain "" to accept a bare Enter.
     """
     import termios
 
@@ -120,12 +122,12 @@ def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float
             answer = line.strip().lower()
             if time.monotonic() - asked > wait_s:
                 writer.write("(too late; ignored)\n")
-                return ""
+                return None
             if answer in valid:
                 return answer
-            writer.write(f"  please answer one of: {', '.join(sorted(valid))}\n")
+            writer.write(f"  please answer one of: {', '.join(sorted(v or 'Enter' for v in valid))}\n")
         writer.write("(no usable answer; not logging in)\n")
-        return ""
+        return None
     finally:
         writer.flush()
         if close_after:
@@ -146,18 +148,55 @@ def tell_terminal(lines: list[str]) -> None:
         writer.close()
 
 
-def choose_item(tab_url: str, items: list[dict[str, Any]]) -> dict[str, Any] | None:
+TYPE_QUESTION = "Type the username and password into that tab and submit?"
+CLIPBOARD_QUESTION = "Put the username, then the password, on this machine's clipboard for you to paste?"
+
+
+def choose_item(tab_url: str, items: list[dict[str, Any]], question: str = TYPE_QUESTION) -> dict[str, Any] | None:
     """Ask the person at the terminal whether (and with which item) to log in."""
     host = urlparse(tab_url).netloc
     head = ["== login request ==", f"  tab:        {host}   ({tab_url.split('?')[0]})"]
     if len(items) == 1:
         it = items[0]
         head.append(f"  1Password:  \"{it['title']}\" (vault {it['vault']})")
-        answer = ask_terminal(head, "Type the username and password into that tab and submit? [y/n]",
-                              {"y", "yes", "n", "no"})
+        answer = ask_terminal(head, f"{question} [y/n]", {"y", "yes", "n", "no"})
         return it if answer in ("y", "yes") else None
     head.append(f"  1Password has {len(items)} logins for this site:")
     head += [f"    [{n}] \"{it['title']}\" (vault {it['vault']})" for n, it in enumerate(items, 1)]
     numbers = {str(n) for n in range(1, len(items) + 1)}
-    answer = ask_terminal(head, f"Log in with which one? [1-{len(items)}, or n]", numbers | {"n", "no"})
+    head.append(f"  {question}")
+    answer = ask_terminal(head, f"With which one? [1-{len(items)}, or n]", numbers | {"n", "no"})
     return items[int(answer) - 1] if answer in numbers else None
+
+
+# --- clipboard handoff ---
+#
+# For sites that refuse synthetic input: the human pastes. The value reaches the
+# clipboard tool on stdin (never on a command line), and is cleared afterwards
+# only if the clipboard still holds it, so something the person copied since is
+# left alone.
+
+
+def clipboard_available() -> bool:
+    return shutil.which("pbcopy") is not None and shutil.which("pbpaste") is not None
+
+
+def clipboard_set(text: str) -> str:
+    """Put `text` on the clipboard. Returns a digest to hand to `clipboard_clear`."""
+    try:
+        subprocess.run(["pbcopy"], input=text, text=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VaultError(f"could not write to the clipboard: {type(exc).__name__}") from exc
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def clipboard_clear(digest: str) -> bool:
+    """Empty the clipboard if it still holds the value `digest` was made from."""
+    try:
+        now = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=10).stdout
+        if hashlib.sha256(now.encode()).hexdigest() != digest:
+            return False
+        subprocess.run(["pbcopy"], input="", text=True, check=True, timeout=10)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False

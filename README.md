@@ -361,6 +361,13 @@ to the `login:` block and the server offers to type the credentials itself:
    connection (no script runs in the page) and presses Enter. Username-then-
    password pages are handled. A code prompt after that is left to the human.
 
+**Sites that refuse synthetic input.** With `op: {method: clipboard}` the server
+never connects to the login tab. After the `y` it puts the username on its own
+clipboard, waits for Enter at the terminal, then puts the password there; the
+human pastes both. The clipboard is cleared when the login completes, on
+`login-cancel`, or after 90 seconds, and only if it still holds that value.
+(macOS `pbcopy`/`pbpaste`. A clipboard shared across devices will carry it too.)
+
 The client gets back only what happened (`filled`, the item's title), never a
 credential. `login-fields` lists the login tab's inputs (attributes, never
 values) and which ones would be typed into, for when a site's form isn't found.
