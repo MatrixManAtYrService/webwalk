@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from webwalk.server.capture import Capture
-from webwalk.server.cdp import CDPError, TabCDP, find_inputs, insert_text, pick_login_fields, press_enter
+from webwalk.server.cdp import CDPError, TabCDP, find_inputs, pick_login_fields, press_enter, type_text
 from webwalk.server.config import SETTINGS
 from webwalk.server.recorder import NetworkRecorder
 
@@ -468,7 +468,7 @@ class BrowserSession:
         """Type into the login tab. Handles one page with both fields, and a
         username page followed by a password page."""
         done = {"username": False, "password": False}
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline and not done["password"]:
             cdp, _ = self._login_tab_sync(driver)
             with cdp:
@@ -476,11 +476,11 @@ class BrowserSession:
                 typed = False
                 if user_field and not done["username"]:
                     cdp.call("Page.bringToFront")
-                    insert_text(cdp, user_field["node"], username)
+                    type_text(cdp, user_field["node"], username)
                     done["username"] = typed = True
                 if pass_field:
                     cdp.call("Page.bringToFront")
-                    insert_text(cdp, pass_field["node"], password)
+                    type_text(cdp, pass_field["node"], password)
                     done["password"] = typed = True
                 if typed and submit:
                     press_enter(cdp)

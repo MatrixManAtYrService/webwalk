@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import random
+import time
 from typing import Any
 
 
@@ -105,12 +107,78 @@ def pick_login_fields(inputs: list[dict[str, Any]]) -> tuple[dict[str, Any] | No
     return username, password
 
 
-def insert_text(cdp: TabCDP, node_id: int, text: str) -> None:
-    cdp.call("DOM.focus", {"nodeId": node_id})
-    cdp.call("Input.insertText", {"text": text})
+# --- typing the way a keyboard does ---
+#
+# `Input.insertText` drops a whole string into a field with no key events at
+# all, and a site that watches how a login form is filled can tell. So fields
+# are clicked with the mouse and typed one key at a time, each with its own
+# key-down and key-up, at a person's pace.
+
+_SHIFTED = dict(zip('!@#$%^&*()_+{}|:"<>?~', "1234567890-=[]\\;',./`", strict=True))
+_PUNCT = {"-": ("Minus", 189), "=": ("Equal", 187), "[": ("BracketLeft", 219), "]": ("BracketRight", 221),
+          "\\": ("Backslash", 220), ";": ("Semicolon", 186), "'": ("Quote", 222), ",": ("Comma", 188),
+          ".": ("Period", 190), "/": ("Slash", 191), "`": ("Backquote", 192), " ": ("Space", 32)}
+
+
+def _key_for(ch: str) -> tuple[str, int, bool]:
+    """(DOM `code`, virtual key code, needs shift) for a character on a US keyboard."""
+    shift = ch in _SHIFTED or ch.isupper()
+    base = _SHIFTED.get(ch, ch).lower()
+    if base.isascii() and base.isalpha():
+        return f"Key{base.upper()}", ord(base.upper()), shift
+    if base.isascii() and base.isdigit():
+        return f"Digit{base}", ord(base), shift
+    code, vk = _PUNCT.get(base, ("", 0))
+    return code, vk, shift
+
+
+def _pause(low: float, high: float) -> None:
+    time.sleep(random.uniform(low, high))
+
+
+def click_node(cdp: TabCDP, node_id: int) -> None:
+    """Move the mouse to a field and click it."""
+    with contextlib.suppress(CDPError):
+        cdp.call("DOM.scrollIntoViewIfNeeded", {"nodeId": node_id})
+    quad = cdp.call("DOM.getBoxModel", {"nodeId": node_id})["model"]["content"]
+    xs, ys = quad[0::2], quad[1::2]
+    x = min(xs) + (max(xs) - min(xs)) * random.uniform(0.25, 0.75)
+    y = min(ys) + (max(ys) - min(ys)) * random.uniform(0.35, 0.65)
+    start_x, start_y = x + random.uniform(-180, 180), y + random.uniform(60, 160)
+    for step in range(1, 9):  # glide in rather than teleport
+        t = step / 8
+        cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": start_x + (x - start_x) * t,
+                                               "y": start_y + (y - start_y) * t})
+        _pause(0.01, 0.03)
+    click = {"x": x, "y": y, "button": "left", "clickCount": 1}
+    cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", **click})
+    _pause(0.05, 0.12)
+    cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", **click})
+
+
+def type_text(cdp: TabCDP, node_id: int, text: str) -> None:
+    """Click a field, then type `text` into it key by key."""
+    click_node(cdp, node_id)
+    cdp.call("DOM.focus", {"nodeId": node_id})  # in case the click landed on a label or overlay
+    _pause(0.25, 0.6)
+    shift_key = {"key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "nativeVirtualKeyCode": 16}
+    for ch in text:
+        code, vk, shift = _key_for(ch)
+        key = {"key": ch, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk,
+               "modifiers": 8 if shift else 0}
+        if shift:
+            cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "modifiers": 8, **shift_key})
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": ch, "unmodifiedText": ch, **key})
+        _pause(0.03, 0.09)
+        cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **key})
+        if shift:
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **shift_key})
+        _pause(0.05, 0.19)
 
 
 def press_enter(cdp: TabCDP) -> None:
+    _pause(0.4, 0.9)
     key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
     cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": "\r", **key})
+    _pause(0.04, 0.1)
     cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **key})
