@@ -902,6 +902,19 @@ class BrowserSession:
                     if host:
                         self._bearers[host] = value
 
+    async def auth_fingerprint(self, host: str) -> str | None:
+        """A short digest of the bearer token last seen for `host` (None if none).
+
+        Lets a caller notice that the page has moved to a new token (after it
+        switches account or refreshes its session) without ever seeing the token.
+        """
+        import hashlib
+
+        driver = await self._ready()
+        await asyncio.to_thread(self._pump_network_sync, driver)
+        token = self._bearers.get(host)
+        return hashlib.sha256(token.encode()).hexdigest()[:12] if token else None
+
     def _read_perf_messages(self, driver: WebDriver) -> list[dict[str, Any]]:
         """Drain Chrome's performance log into a list of raw CDP messages.
 
