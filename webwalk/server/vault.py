@@ -126,7 +126,7 @@ def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float
             if answer in valid:
                 return answer
             writer.write(f"  please answer one of: {', '.join(sorted(v or 'Enter' for v in valid))}\n")
-        writer.write("(no usable answer; not logging in)\n")
+        writer.write("(no usable answer; taken as no)\n")
         return None
     finally:
         writer.flush()
