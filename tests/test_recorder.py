@@ -218,3 +218,15 @@ def test_ws_frame_ts_falls_back_without_offset():
     rec.ingest([_ws_frame("ws1", sent=True, payload="hi", timestamp=42.0)])
     (ws,) = rec.drain()
     assert ws["ts"] == 42.0
+
+
+def test_credential_fields_in_bodies_are_redacted() -> None:
+    from webwalk.server.recorder import redact_body
+
+    body = '{"access_token":"abc.def","chatbot_token": "x\\"y","sessionId":"s1","expires_in":300,"name":"ok"}'
+    out = redact_body(body)
+    assert "abc.def" not in out and "s1" not in out and 'x\\"y' not in out
+    assert '"expires_in":300' in out and '"name":"ok"' in out
+    assert redact_body("username=matt&password=hunter2&remember=1") == "username=matt&password=<redacted>&remember=1"
+    assert redact_body('{"note": "a=b"}') == '{"note": "a=b"}'
+    assert redact_body(None) is None

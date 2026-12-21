@@ -24,6 +24,7 @@ while enabled, auth headers/cookies are redacted from every event.
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from collections.abc import Iterable
 from typing import Any
@@ -37,6 +38,24 @@ logger = structlog.get_logger()
 _REDACT = {"cookie", "authorization", "set-cookie", "x-csrf-token", "x-xsrf-token"}
 # CDP resourceType values worth keeping — the API traffic, not page chrome/CDN.
 _INTERESTING_TYPES = {"XHR", "Fetch"}
+
+
+# Body fields whose values are credentials: a login or session-switch response
+# hands the page a fresh bearer token in its JSON, and a login request carries
+# the password. Captures go to the client, so these never leave as recorded.
+_SECRET_KEY = r"[A-Za-z0-9_-]*(?:token|password|passwd|secret|sessionid|session_id)"
+_SECRET_JSON = re.compile(rf'("{_SECRET_KEY}"\s*:\s*)"(?:[^"\\]|\\.)*"', re.IGNORECASE)
+_SECRET_FORM = re.compile(rf"((?:^|&){_SECRET_KEY}=)[^&]*", re.IGNORECASE)
+
+
+def redact_body(body: str | None) -> str | None:
+    """Blank the values of credential-named fields in a JSON or form body."""
+    if not body:
+        return body
+    body = _SECRET_JSON.sub(r'\1"<redacted>"', body)
+    if "=" in body and not body.lstrip().startswith(("{", "[", "<")):
+        body = _SECRET_FORM.sub(r"\1<redacted>", body)
+    return body
 
 
 def _redact(headers: dict[str, str] | None) -> dict[str, str]:
@@ -167,7 +186,7 @@ class NetworkRecorder:
             "method": request.get("method"),
             "url": url,
             "request_headers": _redact(request.get("headers")),
-            "request_body": self._cap_body(request.get("postData")),
+            "request_body": self._cap_body(redact_body(request.get("postData"))),
             "status": None,
             "response_headers": None,
             "response_content_type": None,
@@ -221,7 +240,7 @@ class NetworkRecorder:
         event = self._await_body.pop(request_id, None)
         if event is None:
             return
-        event["response_body"] = "<binary body omitted>" if base64_encoded else self._cap_body(body)
+        event["response_body"] = "<binary body omitted>" if base64_encoded else self._cap_body(redact_body(body))
 
     # --- output ---
 
