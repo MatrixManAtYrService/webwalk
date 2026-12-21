@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shutil
+import stat
 import subprocess
+import sys
 import time
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlparse
 
 
@@ -66,49 +69,81 @@ def read_credentials(item: dict[str, Any]) -> tuple[str, str]:
 
 
 class NoTerminal(VaultError):
-    """The server has no terminal to ask at."""
+    """The server has nowhere to ask its human."""
+
+
+def _console() -> tuple[TextIO, TextIO, bool]:
+    """(reader, writer, close_after) for talking to the person who started the server.
+
+    The controlling terminal if there is one. Otherwise the server's own stdin
+    and stderr, which is what a server started over `ssh host cmd` (no terminal
+    allocated) has; whoever started it is on the other end of those.
+    """
+    try:
+        # Two handles: a single read+write text handle needs a seekable file, and
+        # a terminal isn't always reported as one.
+        return open("/dev/tty"), open("/dev/tty", "w"), True  # noqa: SIM115
+    except OSError as exc:
+        why = f"{type(exc).__name__}: {exc}"
+    stdin = sys.stdin
+    try:
+        mode = os.fstat(stdin.fileno()).st_mode if stdin and not stdin.closed else 0
+    except (OSError, ValueError):
+        mode = 0
+    if stdin is not None and (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stdin.isatty()):
+        return stdin, sys.stderr, False
+    raise NoTerminal(f"the server has no terminal or usable stdin to ask for approval at (/dev/tty: {why})")
 
 
 def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float = 180.0) -> str:
-    """Show `lines` and ask `question` on the server's controlling terminal until
-    the answer (lowercased) is one of `valid`.
+    """Show `lines` and ask `question` of the person at the server until the
+    answer (lowercased) is one of `valid`.
 
-    Keys pressed before the question appeared are thrown away, so a stray Enter
-    can't answer it. Returns "" if the person gave three unusable answers or
-    took longer than `wait_s` (a late yes is no longer meant).
+    Keys pressed before the question appeared are thrown away (on a terminal), so
+    a stray Enter can't answer it. Returns "" if the person gave three unusable
+    answers or took longer than `wait_s` (a late yes is no longer meant).
     """
     import termios
 
+    reader, writer, close_after = _console()
     try:
-        tty = open("/dev/tty", "r+")  # noqa: SIM115
-    except OSError as exc:
-        raise NoTerminal("the server has no terminal to ask for approval at") from exc
-    with tty:
         asked = time.monotonic()
-        tty.write("\n" + "\n".join(lines) + "\n")
+        writer.write("\n" + "\n".join(lines) + "\n")
         for _ in range(3):
-            tty.write(f"{question} ")
-            tty.flush()
-            with contextlib.suppress(termios.error):
-                termios.tcflush(tty.fileno(), termios.TCIFLUSH)
-            answer = tty.readline().strip().lower()
+            writer.write(f"{question} ")
+            writer.flush()
+            with contextlib.suppress(termios.error, OSError, ValueError):
+                termios.tcflush(reader.fileno(), termios.TCIFLUSH)
+            line = reader.readline()
+            if not line:
+                raise NoTerminal("the server's input is closed, so nobody can answer the approval question")
+            answer = line.strip().lower()
             if time.monotonic() - asked > wait_s:
-                tty.write("(too late; ignored)\n")
+                writer.write("(too late; ignored)\n")
                 return ""
             if answer in valid:
                 return answer
-            tty.write(f"  please answer one of: {', '.join(sorted(valid))}\n")
-        tty.write("(no usable answer; not logging in)\n")
+            writer.write(f"  please answer one of: {', '.join(sorted(valid))}\n")
+        writer.write("(no usable answer; not logging in)\n")
         return ""
+    finally:
+        writer.flush()
+        if close_after:
+            reader.close()
+            writer.close()
 
 
 def tell_terminal(lines: list[str]) -> None:
-    """Print a notice on the server's controlling terminal, if it has one."""
+    """Print a notice to the person at the server, if there is a way to."""
     try:
-        with open("/dev/tty", "w") as tty:
-            tty.write("\n" + "\n".join(lines) + "\n")
-    except OSError:
-        pass
+        reader, writer, close_after = _console()
+    except NoTerminal:
+        return
+    writer.write("\n" + "\n".join(lines) + "\n")
+    writer.flush()
+    if close_after:
+        reader.close()
+        writer.close()
 
 
 def choose_item(tab_url: str, items: list[dict[str, Any]]) -> dict[str, Any] | None:
