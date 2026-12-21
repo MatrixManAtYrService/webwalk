@@ -8,6 +8,7 @@ and only then reads the username and password to type them into that tab.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import subprocess
@@ -64,25 +65,41 @@ def read_credentials(item: dict[str, Any]) -> tuple[str, str]:
     return _op("read", "--no-newline", f"{base}/username"), _op("read", "--no-newline", f"{base}/password")
 
 
-def ask_terminal(lines: list[str], question: str, wait_s: float = 180.0) -> str:
-    """Show `lines` and ask `question` on the server's controlling terminal.
+class NoTerminal(VaultError):
+    """The server has no terminal to ask at."""
 
-    Returns the stripped answer, or "" if there is no terminal or the answer came
-    too late to still be meant.
+
+def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float = 180.0) -> str:
+    """Show `lines` and ask `question` on the server's controlling terminal until
+    the answer (lowercased) is one of `valid`.
+
+    Keys pressed before the question appeared are thrown away, so a stray Enter
+    can't answer it. Returns "" if the person gave three unusable answers or
+    took longer than `wait_s` (a late yes is no longer meant).
     """
+    import termios
+
     try:
         tty = open("/dev/tty", "r+")  # noqa: SIM115
-    except OSError:
-        return ""
+    except OSError as exc:
+        raise NoTerminal("the server has no terminal to ask for approval at") from exc
     with tty:
         asked = time.monotonic()
-        tty.write("\n" + "\n".join(lines) + f"\n{question} ")
-        tty.flush()
-        answer = tty.readline().strip()
-        if time.monotonic() - asked > wait_s:
-            tty.write("(too late; ignored)\n")
-            return ""
-        return answer
+        tty.write("\n" + "\n".join(lines) + "\n")
+        for _ in range(3):
+            tty.write(f"{question} ")
+            tty.flush()
+            with contextlib.suppress(termios.error):
+                termios.tcflush(tty.fileno(), termios.TCIFLUSH)
+            answer = tty.readline().strip().lower()
+            if time.monotonic() - asked > wait_s:
+                tty.write("(too late; ignored)\n")
+                return ""
+            if answer in valid:
+                return answer
+            tty.write(f"  please answer one of: {', '.join(sorted(valid))}\n")
+        tty.write("(no usable answer; not logging in)\n")
+        return ""
 
 
 def tell_terminal(lines: list[str]) -> None:
@@ -101,8 +118,11 @@ def choose_item(tab_url: str, items: list[dict[str, Any]]) -> dict[str, Any] | N
     if len(items) == 1:
         it = items[0]
         head.append(f"  1Password:  \"{it['title']}\" (vault {it['vault']})")
-        answer = ask_terminal(head, "Type the username and password into that tab and submit? [y/N]")
-        return it if answer.lower() in ("y", "yes") else None
-    head += [f"  [{n}] \"{it['title']}\" (vault {it['vault']})" for n, it in enumerate(items, 1)]
-    answer = ask_terminal(head, f"Log in with which 1Password item? [1-{len(items)}, or n]")
-    return items[int(answer) - 1] if answer.isdigit() and 1 <= int(answer) <= len(items) else None
+        answer = ask_terminal(head, "Type the username and password into that tab and submit? [y/n]",
+                              {"y", "yes", "n", "no"})
+        return it if answer in ("y", "yes") else None
+    head.append(f"  1Password has {len(items)} logins for this site:")
+    head += [f"    [{n}] \"{it['title']}\" (vault {it['vault']})" for n, it in enumerate(items, 1)]
+    numbers = {str(n) for n in range(1, len(items) + 1)}
+    answer = ask_terminal(head, f"Log in with which one? [1-{len(items)}, or n]", numbers | {"n", "no"})
+    return items[int(answer) - 1] if answer in numbers else None

@@ -494,7 +494,7 @@ class BrowserSession:
                                   + (f" and is named {item!r}" if item else "")}
             chosen = await asyncio.to_thread(vault.choose_item, url, items)
             if chosen is None:
-                return {"filled": False, "reason": "declined_at_terminal"}
+                return {"filled": False, "reason": "declined_at_terminal", "matching_items": len(items)}
             # The human may have taken a while: make sure the tab is still where it was.
             await asyncio.to_thread(self._await_login_form_sync, driver, 5.0)
             username, password = await asyncio.to_thread(vault.read_credentials, chosen)
@@ -504,6 +504,8 @@ class BrowserSession:
                 del username, password
             logger.info("login_credentials_typed", item=chosen["title"], host=host, **done)
             return {"filled": done["password"], "typed": done, "item": chosen["title"], "submitted": submit}
+        except vault.NoTerminal as exc:
+            return {"filled": False, "reason": "no_terminal", "detail": str(exc)}
         except (vault.VaultError, CDPError) as exc:
             return {"filled": False, "reason": "error", "detail": str(exc)}
         finally:
