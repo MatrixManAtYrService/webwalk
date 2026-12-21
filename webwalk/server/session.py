@@ -546,6 +546,41 @@ class BrowserSession:
         finally:
             self._filling = False
 
+    @staticmethod
+    def _outline_requests(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Method, host, path and status of each page/API request in a batch of
+        network events. No query strings, headers or bodies: a login's traffic
+        carries the password, and this is safe to hand to a client."""
+        from urllib.parse import urlparse
+
+        live: dict[str, dict[str, Any]] = {}  # requestId -> its latest hop
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            params = msg.get("params") or {}
+            rid = params.get("requestId")
+            if msg.get("method") == "Network.requestWillBeSent" and params.get("type") in ("Document", "XHR", "Fetch"):
+                if rid in live and params.get("redirectResponse"):
+                    # A redirect reuses the request id: close the hop that was redirected.
+                    live[rid]["status"] = params["redirectResponse"].get("status")
+                request = params.get("request") or {}
+                url = urlparse(request.get("url") or "")
+                live[rid] = {"method": request.get("method"), "host": url.netloc, "path": url.path,
+                             "type": params.get("type"), "status": None}
+                out.append(live[rid])
+            elif msg.get("method") == "Network.responseReceived" and rid in live:
+                live[rid]["status"] = (params.get("response") or {}).get("status")
+            elif msg.get("method") == "Network.loadingFailed" and rid in live:
+                live[rid]["status"] = f"failed: {params.get('errorText')}"
+        return out
+
+    async def login_trace(self) -> dict[str, Any]:
+        """During a login: an outline of the requests made since the last look."""
+        if self._login is None:
+            raise ValueError("no login in progress")
+        driver = await self._ready(during_login=True)
+        messages = await asyncio.to_thread(self._read_perf_messages, driver)
+        return {"requests": self._outline_requests(messages)}
+
     def _find_ready_tab_sync(self, driver: WebDriver, ready_url: str) -> dict[str, Any]:
         """Is some tab at the logged-in URL? If so, move the driver's focus to it."""
         infos = driver.execute_cdp_cmd("Target.getTargets", {}).get("targetInfos", [])

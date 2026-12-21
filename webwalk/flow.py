@@ -247,7 +247,7 @@ def do_run(flow: Flow, *, to: str = "", window: str = "", once: bool = False,
     )
 
 
-def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> None:
+def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None, manual: bool = False) -> None:
     """Hand a login to the human and block until they are in.
 
     Driven by the flow's `login:` block. Optionally wipes the browser profile,
@@ -269,7 +269,7 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> No
     op = cfg.get("op")
     opts = op if isinstance(op, dict) else {}
     use_op = False
-    if op:
+    if op and not manual:
         typer.echo("Looking up the login in 1Password on the server (it may ask for authorization there)...", err=True)
         found = _call("/session/login/authorize", timeout=180.0, json={"url": cfg["url"], "item": opts.get("item")})
         typer.echo(f"1Password: {json.dumps(found)}", err=True)
@@ -307,6 +307,11 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None) -> No
                     "If this stalls, have the human click something that loads data.",
                     err=True,
                 )
+    if last.get("state") == "waiting_for_login":
+        # Not logged in: show what the login page asked the site and how it answered.
+        trace = _call("/session/login/trace", method="GET")
+        last = {**last, "requests": [r for r in trace.get("requests", []) if r.get("method") != "GET"
+                                     or r.get("type") == "Document"]}
     typer.echo(json.dumps({"timed_out": True, **last}, indent=2))
     raise typer.Exit(1)
 
@@ -362,9 +367,10 @@ def bind_flow_commands(app: typer.Typer, flow: Flow) -> None:
     def login(
         timeout: Annotated[float, typer.Option(help="Seconds to wait for the human")] = 540.0,
         wipe: Annotated[bool | None, typer.Option("--wipe/--no-wipe", help="Override the flow's wipe_profile")] = None,
+        manual: Annotated[bool, typer.Option("--manual", help="Skip 1Password; the human types")] = False,
     ) -> None:
         """Open the flow's login page for a human, wait until they're in, then attach."""
-        do_login(flow, timeout, wipe)
+        do_login(flow, timeout, wipe, manual)
 
 
 # Module-level so Typer's `get_type_hints` can resolve it inside the annotations
@@ -409,9 +415,10 @@ def add_generic_flow_commands(app: typer.Typer) -> None:
         flow: Annotated[str, _FLOW_OPT],
         timeout: Annotated[float, typer.Option(help="Seconds to wait for the human")] = 540.0,
         wipe: Annotated[bool | None, typer.Option("--wipe/--no-wipe", help="Override the flow's wipe_profile")] = None,
+        manual: Annotated[bool, typer.Option("--manual", help="Skip 1Password; the human types")] = False,
     ) -> None:
         """Open a flow's login page for a human, wait until they're in, then attach."""
-        do_login(resolve(flow), timeout, wipe)
+        do_login(resolve(flow), timeout, wipe, manual)
 
 
 def run_flow_cli(flow: Flow) -> None:

@@ -149,6 +149,14 @@ async def session_login_fields() -> dict[str, Any]:
         raise HTTPException(status_code=400, detail={"error": str(exc)})
 
 
+@app.get("/session/login/trace")
+async def session_login_trace() -> dict[str, Any]:
+    try:
+        return await SESSION.login_trace()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
+
+
 @app.post("/session/login/cancel")
 async def session_login_cancel() -> dict[str, Any]:
     try:
