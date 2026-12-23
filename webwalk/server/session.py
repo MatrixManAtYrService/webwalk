@@ -33,7 +33,16 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from webwalk.server.capture import Capture
-from webwalk.server.cdp import CDPError, TabCDP, find_inputs, pick_login_fields, press_enter, type_text
+from webwalk.server.cdp import (
+    CLEAR_OF,
+    CDPError,
+    TabCDP,
+    find_inputs,
+    has_entry_fields,
+    pick_login_fields,
+    press_enter,
+    type_text,
+)
 from webwalk.server.config import SETTINGS
 from webwalk.server.recorder import NetworkRecorder
 
@@ -706,13 +715,34 @@ class BrowserSession:
         messages = await asyncio.to_thread(self._read_perf_messages, driver)
         return {"requests": self._outline_requests(messages)}
 
-    def _find_ready_tab_sync(self, driver: WebDriver, ready_url: str) -> dict[str, Any]:
-        """Is some tab at the logged-in URL? If so, move the driver's focus to it."""
+    def _find_ready_tab_sync(self, driver: WebDriver, ready_url: str, clear_of: str | None = None) -> dict[str, Any]:
+        """Is some tab at the logged-in URL? If so, move the driver's focus to it.
+
+        With `clear_of`, the tab must also show no input of that kind ("password",
+        or "entry" for anything a credential or one-time code goes into), and must
+        have looked that way on the previous poll too, so the blank moment between
+        two pages is not taken for the end. For sites whose sign-in form sits at
+        the same address as the signed-in page. Checked over DevTools before the
+        driver touches the tab."""
         infos = driver.execute_cdp_cmd("Target.getTargets", {}).get("targetInfos", [])
         pages = [t for t in infos if t.get("type") == "page"]
         hit = next((t for t in pages if ready_url in (t.get("url") or "")), None)
         if hit is None:
             return {"found": False, "tabs": len(pages)}
+        if clear_of:
+            address = (driver.capabilities.get("goog:chromeOptions") or {}).get("debuggerAddress")
+            if not address:
+                raise ValueError("this browser exposes no DevTools address (remote WebDriver?)")
+            try:
+                with TabCDP(address, hit["targetId"]) as cdp:
+                    busy = has_entry_fields(find_inputs(cdp), clear_of)
+            except Exception:
+                busy = True  # mid-navigation, or the tab went away: not ready
+            streak = 0 if busy else int((self._login or {}).get("clear_streak", 0)) + 1
+            if self._login is not None:
+                self._login["clear_streak"] = streak
+            if streak < 2:
+                return {"found": False, "tabs": len(pages), "waiting_on": "fields" if busy else "settling"}
         handle = next((h for h in driver.window_handles if h.split("CDwindow-", 1)[-1] == hit["targetId"]), None)
         if handle is None:
             return {"found": False, "tabs": len(pages)}
@@ -720,16 +750,21 @@ class BrowserSession:
             driver.switch_to.window(handle)
         return {"found": True, "tabs": len(pages), "url": hit.get("url")}
 
-    async def login_poll(self, ready_url: str, token_hosts: list[str] | None = None) -> dict[str, Any]:
+    async def login_poll(
+        self, ready_url: str, token_hosts: list[str] | None = None, clear_of: str | None = None
+    ) -> dict[str, Any]:
         """One look at whether the login has finished. Call repeatedly.
 
-        `waiting_for_login` until a tab's URL contains `ready_url`; then the driver
+        `waiting_for_login` until a tab's URL contains `ready_url` (and, with
+        `clear_of`, shows no such input field: see `_find_ready_tab_sync`); then the driver
         focuses that tab, telemetry goes on (discarding the login's traffic first)
         and the browser is unlocked. `waiting_for_token` while any of `token_hosts`
         has not yet been seen carrying a bearer token; else `ready`.
         """
         driver = await self._ready(during_login=True)
-        found = await asyncio.to_thread(self._find_ready_tab_sync, driver, ready_url)
+        if clear_of is not None and clear_of not in CLEAR_OF:
+            raise ValueError(f"ready_clear_of must be one of {sorted(CLEAR_OF)}, got {clear_of!r}")
+        found = await asyncio.to_thread(self._find_ready_tab_sync, driver, ready_url, clear_of)
         if not found["found"] or self._filling:
             return {"state": "waiting_for_login", "tabs": found["tabs"], "telemetry": self.capture.enabled}
         if not self.capture.enabled:

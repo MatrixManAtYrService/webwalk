@@ -33,6 +33,10 @@ Manifest (`flow.yaml`)::
     login:                                 # optional: how `login` hands off to a human
       url: https://example.com/login       # opened in a fresh tab the driver never drives
       ready_url: example.com/home          # a tab whose URL contains this is logged in
+      ready_clear_of: entry                # optional, for a site whose sign-in form is at the
+                                           # same address as the signed-in page: the tab must
+                                           # also show no password field ("password") or no
+                                           # field a credential or code goes into ("entry")
       wipe_profile: true                   # delete the browser profile first (default false);
                                            # keep_extensions: clear all site data but keep
                                            # installed extensions (a password manager's)
@@ -292,7 +296,8 @@ def do_login(flow: Flow, timeout: float = 540.0, wipe: bool | None = None, manua
         typer.echo(f"1Password: {json.dumps(filled)}", err=True)
     typer.echo("Waiting for the login to finish (a human can complete or do it by hand in that tab)...", err=True)
 
-    body = {"ready_url": cfg["ready_url"], "token_hosts": list(cfg.get("token_hosts") or [])}
+    body = {"ready_url": cfg["ready_url"], "token_hosts": list(cfg.get("token_hosts") or []),
+            "clear_of": cfg.get("ready_clear_of")}
     deadline = time.monotonic() + timeout
     last: dict[str, Any] = {}
     announced = ""

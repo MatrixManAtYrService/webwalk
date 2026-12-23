@@ -88,6 +88,24 @@ def find_inputs(cdp: TabCDP) -> list[dict[str, Any]]:
     return found
 
 
+# What `ready_clear_of` in a flow's login block may name, and the input types each covers.
+CLEAR_OF = {
+    "password": {"password"},
+    # anything a credential or a one-time code could be typed into
+    "entry": {"password", None, "text", "email", "tel", "number", "search"},
+}
+
+
+def has_entry_fields(inputs: list[dict[str, Any]], kind: str) -> bool:
+    """Is a visible, editable input of the kind named still on the page?"""
+    types = CLEAR_OF[kind]
+    for i in inputs:
+        kind_of = (i.get("type") or "").lower() or None  # an <input> with no type is a text field
+        if i["visible"] and not i["readonly"] and kind_of in types:
+            return True
+    return False
+
+
 def pick_login_fields(inputs: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """(username field, password field) among the visible inputs; either may be None."""
     usable = [i for i in inputs if i["visible"] and not i["readonly"]]

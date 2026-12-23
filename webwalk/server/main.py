@@ -107,6 +107,7 @@ class LoginBeginBody(BaseModel):
 class LoginPollBody(BaseModel):
     ready_url: str  # a tab whose URL contains this is logged in
     token_hosts: list[str] = []  # hosts that must have been seen carrying a bearer token
+    clear_of: str | None = None  # "password" or "entry": the tab must also show no such input
 
 
 @app.post("/session/login/begin")
@@ -168,7 +169,10 @@ async def session_login_cancel() -> dict[str, Any]:
 
 @app.post("/session/login/poll")
 async def session_login_poll(body: LoginPollBody) -> dict[str, Any]:
-    return await SESSION.login_poll(body.ready_url, body.token_hosts)
+    try:
+        return await SESSION.login_poll(body.ready_url, body.token_hosts, body.clear_of)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": str(exc)})
 
 
 # --- windows / tabs ---
