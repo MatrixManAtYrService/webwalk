@@ -45,7 +45,7 @@ class _Tab:
     def __init__(self, *a: Any) -> None:
         pass
 
-    def __enter__(self) -> "_Tab":
+    def __enter__(self) -> _Tab:
         return self
 
     def __exit__(self, *exc: object) -> None:
