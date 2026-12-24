@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, TextIO
 from urllib.parse import urlparse
@@ -96,43 +97,74 @@ def _console() -> tuple[TextIO, TextIO, bool]:
     raise NoTerminal(f"the server has no terminal or usable stdin to ask for approval at (/dev/tty: {why})")
 
 
+def _read_line(reader: TextIO, deadline: float, pending: bytearray) -> str | None:
+    """One line from the person at the server, or None once `deadline` passes.
+
+    Read straight from the descriptor, not through the text handle: its buffer
+    would hide lines from `select` and the wait would outlast the deadline.
+    """
+    import select
+
+    fd = reader.fileno()
+    while b"\n" not in pending:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            return None
+        chunk = os.read(fd, 1024)
+        if not chunk:
+            raise NoTerminal("the server's input is closed, so nobody can answer the approval question")
+        pending += chunk
+    line, _, rest = bytes(pending).partition(b"\n")
+    pending[:] = rest
+    return line.decode(errors="replace")
+
+
+# One question at a time: a second asker waits its turn instead of printing over the first.
+_asking = threading.Lock()
+
+
 def ask_terminal(lines: list[str], question: str, valid: set[str], wait_s: float = 180.0) -> str | None:
     """Show `lines` and ask `question` of the person at the server until the
     answer (lowercased) is one of `valid`.
 
     Keys pressed before the question appeared are thrown away (on a terminal), so
-    a stray Enter can't answer it. Returns None if the person gave three unusable
-    answers or took longer than `wait_s` (a late yes is no longer meant). `valid`
-    may contain "" to accept a bare Enter.
+    a stray Enter can't answer it. The question expires `wait_s` after it was
+    shown: the terminal says so and None is returned, so an unanswered question
+    never lingers to swallow whatever is typed next. Also None after three
+    unusable answers. `valid` may contain "" to accept a bare Enter.
     """
     import termios
 
-    reader, writer, close_after = _console()
-    try:
-        asked = time.monotonic()
-        writer.write("\n" + "\n".join(lines) + "\n")
-        for _ in range(3):
-            writer.write(f"{question} ")
+    with _asking:
+        reader, writer, close_after = _console()
+        try:
+            deadline = time.monotonic() + wait_s
+            pending = bytearray()  # typed but not yet taken as an answer, within this one question
+            writer.write("\n" + "\n".join(lines) + "\n")
+            for _ in range(3):
+                writer.write(f"{question} ")
+                writer.flush()
+                with contextlib.suppress(termios.error, OSError, ValueError):
+                    termios.tcflush(reader.fileno(), termios.TCIFLUSH)
+                line = _read_line(reader, deadline, pending)
+                if line is None:
+                    with contextlib.suppress(termios.error, OSError, ValueError):
+                        termios.tcflush(reader.fileno(), termios.TCIFLUSH)  # drop a half-typed answer
+                    writer.write(
+                        f"\n(no answer within {wait_s:.0f} seconds; this question has expired and counts as no)\n"
+                    )
+                    return None
+                answer = line.strip().lower()
+                if answer in valid:
+                    return answer
+                writer.write(f"  please answer one of: {', '.join(sorted(v or 'Enter' for v in valid))}\n")
+            writer.write("(no usable answer; taken as no)\n")
+            return None
+        finally:
             writer.flush()
-            with contextlib.suppress(termios.error, OSError, ValueError):
-                termios.tcflush(reader.fileno(), termios.TCIFLUSH)
-            line = reader.readline()
-            if not line:
-                raise NoTerminal("the server's input is closed, so nobody can answer the approval question")
-            answer = line.strip().lower()
-            if time.monotonic() - asked > wait_s:
-                writer.write("(too late; ignored)\n")
-                return None
-            if answer in valid:
-                return answer
-            writer.write(f"  please answer one of: {', '.join(sorted(v or 'Enter' for v in valid))}\n")
-        writer.write("(no usable answer; taken as no)\n")
-        return None
-    finally:
-        writer.flush()
-        if close_after:
-            reader.close()
-            writer.close()
+            if close_after:
+                reader.close()
+                writer.close()
 
 
 def tell_terminal(lines: list[str]) -> None:
